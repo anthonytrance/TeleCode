@@ -43,6 +43,9 @@ describe("loadConfig", () => {
     delete process.env.ENABLE_TELEGRAM_LOGIN;
     delete process.env.ENABLE_TELEGRAM_REACTIONS;
     delete process.env.ENABLE_CLAUDE_PROVIDER;
+    process.env.ENABLE_ANTIGRAVITY_PROVIDER = "false";
+    delete process.env.ANTIGRAVITY_MAX_PARALLEL_TURNS;
+    delete process.env.ANTIGRAVITY_CLI_PATH;
     delete process.env.CLAUDE_BIN;
     delete process.env.CLAUDE_SDK_BIN;
     delete process.env.CLAUDE_DEFAULT_MODEL;
@@ -133,6 +136,8 @@ describe("loadConfig", () => {
       enableTelegramLogin: true,
       enableTelegramReactions: false,
       enableClaudeProvider: false,
+      enableAntigravityProvider: false,
+      antigravityMaxParallelTurns: 3,
       claudeBin: defaultClaudeBinForTest(),
       claudeSdkBin: undefined,
       claudeConfigDir: path.join(homedir(), ".telecode", "claude-config"),
@@ -203,6 +208,22 @@ describe("loadConfig", () => {
     expect(config.claudeContextWindow).toBe(200000);
     expect(config.claudeAutoCompactWindow).toBe(200000);
     expect(config.workspace).toBe(process.cwd());
+  });
+
+  it("detects an Antigravity executable override and validates its parallel limit", () => {
+    process.env.TELEGRAM_BOT_TOKEN = "bot-token";
+    process.env.TELEGRAM_ALLOWED_USER_IDS = "123";
+    const cli = path.join(tempDir, "agy-test"); writeFileSync(cli, "fixture");
+    process.env.ANTIGRAVITY_CLI_PATH = cli;
+    delete process.env.ENABLE_ANTIGRAVITY_PROVIDER;
+    process.env.ANTIGRAVITY_MAX_PARALLEL_TURNS = "2";
+    expect(loadConfig()).toMatchObject({ enableAntigravityProvider: true, antigravityMaxParallelTurns: 2 });
+    process.env.ENABLE_ANTIGRAVITY_PROVIDER = "false";
+    expect(loadConfig().enableAntigravityProvider).toBe(false);
+    process.env.ANTIGRAVITY_MAX_PARALLEL_TURNS = "0";
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(loadConfig().antigravityMaxParallelTurns).toBe(3);
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("ANTIGRAVITY_MAX_PARALLEL_TURNS"));
   });
 
   it("throws when a user id is invalid", () => {

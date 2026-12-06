@@ -40,6 +40,7 @@ export interface CodexSessionRuntime {
   listAllSessions(limit?: number): CodexThreadRecord[];
   listWorkspaces(): string[];
   listModels(): CodexModelRecord[];
+  refreshModels?(): Promise<CodexModelRecord[]>;
   setModel(slug: string): string;
   runText(input: CodexPromptInput): Promise<string>;
   setReasoningEffort(effort: CodexReasoningEffort): void;
@@ -47,6 +48,8 @@ export interface CodexSessionRuntime {
   getSelectedLaunchProfile(): CodexLaunchProfile;
   handback(): { threadId: string | null; workspace: string };
   dispose(): void;
+  /** Wait until disposal has released the child process's exclusive thread writers. */
+  waitForRelease?(): Promise<void>;
 }
 
 export async function createCodexSession(

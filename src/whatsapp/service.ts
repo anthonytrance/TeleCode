@@ -6,7 +6,7 @@ import path from "node:path";
 import type { WhatsAppAgent } from "./agent.js";
 import type { WhatsAppConfig } from "./config.js";
 import { GowaClient } from "./gowa.js";
-import { AGENT_PREFIX, isOwnerChat, isPrincipalChat, isSendApproval, parseWebhook, recipientJid, splitWhatsAppText, verifySignature, type WhatsAppMessage } from "./policy.js";
+import { AGENT_PREFIX, isOwnerChat, isPrincipalChat, isExplicitSendApproval, isSendApproval, parseWebhook, recipientJid, splitWhatsAppText, verifySignature, type WhatsAppMessage } from "./policy.js";
 import { WhatsAppStore } from "./store.js";
 import { transcribeAudio } from "../voice.js";
 import { statSync } from "node:fs";
@@ -63,14 +63,15 @@ export class WhatsAppService {
       return true;
     }
     if (message.ownerChat) {
-      if (this.agent.commandsOwnedByCore && !/^\/send(?:\s|$)/.test(message.body) && (message.mediaType || !isSendApproval(message.body))) {
+      const approvesDraft = !message.mediaType && this.isDraftApproval(message.ownerChat, message.body);
+      if (this.agent.commandsOwnedByCore && !/^\/send(?:\s|$)/.test(message.body) && !approvesDraft) {
         this.store.mark(message, "running");
         if (/^\/(?:abort|stop)(?:\s|$)/.test(message.body)) this.abortGeneration.set(message.ownerChat, (this.abortGeneration.get(message.ownerChat) ?? 0) + 1);
         const job = this.dispatchCore(message).finally(() => this.jobs.delete(job));
         this.jobs.add(job);
         return true;
       }
-      if (/^\/(?:abort|send|status|help)(?:\s|$)/.test(message.body) || (!message.mediaType && isSendApproval(message.body))) {
+      if (/^\/(?:abort|send|status|help)(?:\s|$)/.test(message.body) || approvesDraft) {
         this.store.mark(message, "running");
         const task = this.handleImmediate(message).catch(() => {
           this.store.mark(message, "failed", "Command or delivery failed; inspect status before retrying.");
@@ -79,6 +80,10 @@ export class WhatsAppService {
       } else this.wake(message.ownerChat);
     }
     return true;
+  }
+
+  private isDraftApproval(chat: string, text: string): boolean {
+    return isExplicitSendApproval(text) || (isSendApproval(text) && this.store.hasRecentReviewedDraft(chat));
   }
 
   private async dispatchCore(message: WhatsAppMessage): Promise<void> {
@@ -98,7 +103,7 @@ export class WhatsAppService {
         }
       }
       if (this.stopping || generation !== (this.abortGeneration.get(message.ownerChat!) ?? 0)) throw new Error("Input preparation was aborted.");
-      if (!message.guest && isSendApproval(text) && !attachments) await this.handleImmediate({ ...message, body: text });
+      if (!message.guest && this.isDraftApproval(message.ownerChat!, text) && !attachments) await this.handleImmediate({ ...message, body: text });
       else await this.agent.run(message.ownerChat!, text, async (reply) => this.reply(message, "core-error", reply), attachments, this.store.eventKey(message));
       this.store.mark(message, "completed");
     } catch (error) {
@@ -131,6 +136,12 @@ export class WhatsAppService {
       this.store.finishSend(receiptKey, id);
       return id;
     } catch (error) { this.store.finishSend(receiptKey); throw error; }
+  }
+
+  async editOwnerText(chat: string, id: string, text: string): Promise<void> {
+    if (this.stopping || !isPrincipalChat(chat, this.config)) throw new Error("Channel delivery is not authorized.");
+    await this.gowa.edit(chat, id, text);
+    this.typing.sent(chat);
   }
 
   private wake(chat: string): void {
@@ -167,7 +178,7 @@ export class WhatsAppService {
           if (!input.trim() && attachments) input = "Please describe the attached file.";
         }
         if (this.stopping || generation !== (this.abortGeneration.get(chat) ?? 0)) throw new Error("WhatsApp turn aborted while preparing input.");
-        if (message.mediaType === "audio" && isSendApproval(input)) {
+        if (message.mediaType === "audio" && this.isDraftApproval(chat, input)) {
           await this.handleImmediate({ ...message, body: input });
           continue;
         }
@@ -293,6 +304,29 @@ export class WhatsAppService {
     return promise;
   }
 
+  /** Consume an actual owner reply already admitted through the signed webhook. */
+  async applyRecordedApproval(owner: string, messageId: string): Promise<string> {
+    if (!isOwnerChat(owner, this.config)) throw new Error("Approval must come from an owner conversation.");
+    const recorded = this.store.recordedOwnerMessage(owner, messageId);
+    if (!recorded || recorded.message.ownerChat !== owner || recorded.message.guest || recorded.message.mediaType || !isSendApproval(recorded.message.body)) {
+      throw new Error("No signed owner send approval exists for that message.");
+    }
+    const key = `owner-approval:${owner}:${messageId}`;
+    const previous = this.store.sent(key);
+    if (previous?.status === "sent" && previous.messageId) return previous.messageId;
+    if (previous) throw new Error("Approval delivery is uncertain; inspect the conversation before retrying.");
+    if (Date.now() - recorded.receivedAt > 10 * 60_000 || recorded.receivedAt > Date.now() + 120_000) throw new Error("That owner approval is no longer recent.");
+    // Bind to the preview visible when the human replied, never a later draft.
+    const draftId = this.store.reviewedDraftAt(owner, recorded.receivedAt);
+    if (!this.store.claimSend(key, owner, JSON.stringify({ draftId, messageId }))) throw new Error("That approval was already submitted.");
+    try {
+      const sent = await this.sendDraft(draftId, owner);
+      this.store.finishSend(key, sent);
+      await this.reply(recorded.message, "approval-applied", "WhatsApp accepted the reviewed message.").catch(() => {});
+      return sent;
+    } catch (error) { this.store.finishSend(key); throw error; }
+  }
+
   async idle(): Promise<void> { await Promise.all([...this.active.values(), ...this.jobs]); await this.sendQueue; }
 
   async close(): Promise<void> {
@@ -348,7 +382,7 @@ export class WhatsAppService {
         const draft = this.store.draft(owner, recipientJid(String(input.to ?? "")), String(input.text ?? ""), files);
         if (owner !== "telegram") {
           const review: WhatsAppMessage = { id: `draft-review-${draft.id}`, chatId: owner, sender: this.config.number + "@s.whatsapp.net", ownerChat: owner, body: "", fromMe: true, timestamp: Date.now() };
-          await this.reply(review, "review", `Draft to ${draft.chat}:\n\n${draft.body}${files.length ? "\n\nDocuments:\n" + attachmentReview(files) : ""}\n\nReply "send it" to approve this draft, or use /send ${draft.id}.`);
+          await this.reply(review, "review", `Draft to ${draft.chat}:\n\n${draft.body}${files.length ? "\n\nDocuments:\n" + attachmentReview(files) : ""}\n\nReply "sure", "yes", "go ahead" or "send it" to approve this draft, or use /send ${draft.id}.`);
           this.store.markReviewed(String(draft.id));
         }
         result = { ...this.store.getDraft(String(draft.id)), reviewDelivered: owner !== "telegram" };
@@ -362,9 +396,14 @@ export class WhatsAppService {
         if (caption.length > 3500) throw new Error("Document caption is too long.");
         const draft = this.store.draft(owner, owner, caption, files);
         result = { messageId: await this.sendDraft(String(draft.id), owner), files };
+      } else if (req.method === "POST" && url.pathname === "/apply-approval") {
+        const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
+        const owner = recipientJid(String(input.ownerChat ?? ""));
+        if (typeof input.messageId !== "string" || !input.messageId || input.messageId.length > 256) throw new Error("An actual owner message ID is required.");
+        result = { messageId: await this.applyRecordedApproval(owner, input.messageId) };
       } else if (req.method === "POST" && url.pathname === "/confirm") {
         const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
-        // WhatsApp approvals only enter through an actual, signed owner /send message.
+        // WhatsApp approvals only enter through an actual, signed owner reply.
         // This local endpoint is for the existing trusted Telegram agent workflow.
         if (input.approved !== true) throw new Error("Explicit approval of the final draft is required.");
         result = { messageId: await this.sendDraft(String(input.id ?? ""), "telegram") };

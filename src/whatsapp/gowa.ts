@@ -47,6 +47,11 @@ export class GowaClient {
     return result.message_id;
   }
 
+  async edit(chat: string, messageId: string, text: string): Promise<void> {
+    await this.assertAccount();
+    await this.request(`/message/${encodeURIComponent(messageId)}/update`, "POST", { phone: chat, message: text });
+  }
+
   async sendDocument(chat: string, file: WhatsAppAttachment, caption = "", messageId?: string): Promise<string> {
     if (!this.mediaRoot) throw new Error("WhatsApp media storage is unavailable.");
     await verifyAttachment(file, path.join(this.mediaRoot, "..", "outgoing"));

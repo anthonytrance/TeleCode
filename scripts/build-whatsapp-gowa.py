@@ -75,9 +75,9 @@ def main():
     settings = source / "config" / "settings.go"
     settings_text = settings.read_text(encoding="utf-8").replace('AppVersion             = "v9.9.0-telecode.1"', 'AppVersion             = "v9.9.0"')
     settings.write_text(settings_text, encoding="utf-8", newline="\n")
-    settings_text = settings.read_text(encoding="utf-8").replace('AppVersion             = "v9.9.0-telecode.2"', 'AppVersion             = "v9.9.0"')
+    settings_text = settings.read_text(encoding="utf-8").replace('AppVersion             = "v9.9.0-telecode.2"', 'AppVersion             = "v9.9.0"').replace('AppVersion             = "v9.9.0-telecode.3"', 'AppVersion             = "v9.9.0"')
     settings.write_text(settings_text, encoding="utf-8", newline="\n")
-    replace(settings, 'AppVersion             = "v9.9.0"', 'AppVersion             = "v9.9.0-telecode.3"')
+    replace(settings, 'AppVersion             = "v9.9.0"', 'AppVersion             = "v9.9.0-telecode.4"')
     app = source / "usecase" / "app.go"
     replace(app, '\t// Connect before requesting pairing code.\n\tif !client.IsConnected() {\n\t\tif err = client.Connect(); err != nil {\n\t\t\treturn loginCode, err\n\t\t}\n\t}', '\t// Establish a fresh, QR-ready socket before requesting a phone code.\n\tif err = prepareTelecodePhonePairing(ctx, client); err != nil {\n\t\treturn loginCode, err\n\t}')
     replace(app, 'logrus.Infof("Successfully paired phone with code: %s", loginCode)', 'logrus.Info("Phone-linking code generated; awaiting confirmation on the phone")')
@@ -89,7 +89,7 @@ def main():
     replace(timeout, 'ctx, cancel := context.WithTimeout(c.Context(), timeout)', 'effective := timeout\n\t\tif strings.HasSuffix(c.Path(), "/send/file") || (strings.Contains(c.Path(), "/message/") && strings.HasSuffix(c.Path(), "/download")) { effective = 20 * time.Minute }\n\t\tctx, cancel := context.WithTimeout(c.Context(), effective)')
     replace(timeout, '\t\tc.SetContext(ctx)', '\t\tpinned, err := telecodeMessageContext(ctx, c.Get("X-Telecode-Message-Id"))\n\t\tif err != nil { return fiber.NewError(400, err.Error()) }\n\t\tc.SetContext(pinned)')
     resources = Path(__file__).resolve().parent / "whatsapp-gowa"
-    for name in ["telecode_document.go", "telecode_document_test.go", "telecode_pairing.go", "telecode_pairing_test.go"]:
+    for name in ["telecode_document.go", "telecode_document_test.go", "telecode_document_path_windows.go", "telecode_document_path_other.go", "telecode_pairing.go", "telecode_pairing_test.go"]:
         shutil.copyfile(resources / name, source / "usecase" / name)
     for name in ["telecode_download.go", "telecode_download_test.go"]:
         shutil.copyfile(resources / name, source / "pkg" / "utils" / name)

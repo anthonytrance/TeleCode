@@ -546,6 +546,7 @@ describe("Claude bot flow", () => {
     const prompts: string[] = [];
     const makeRuntime = (profile?: string) => ({
       available: () => true,
+      external: () => undefined,
       create: vi.fn(async (workspace: string) => { created.push({ workspace, profile }); return { id: `native-${profile ?? "default"}-${++count}`, info: {} }; }),
       resume: vi.fn(async () => {}),
       command: vi.fn(async () => ({ type: "exec", output: "native" })),
@@ -599,7 +600,7 @@ describe("Claude bot flow", () => {
       expect(registry.getActiveProvider(lane)).toBe("hermes");
       await bot.channels.dispatch(bot, port, "write a caption");
       await waitFor(() => output.includes("Guest answer"));
-      expect(prompts.at(-1)).toMatch(/^social\|GUEST_RULES\n\nGuest message:\nwrite a caption/);
+      expect(prompts.at(-1)).toMatch(/^social\|write a caption\n\nTeleCode channel context:\nGUEST_RULES/);
       await waitForAgentSessionsIdle(tempDir);
       await bot.channels.dispatch(bot, port, "/claude");
       expect(output.at(-1)).toContain("Now using claude");
@@ -678,6 +679,7 @@ describe("Claude bot flow", () => {
       create: vi.fn(async () => ({ id: "native-new", info: {} })),
       resume: vi.fn(async () => {}),
       listSessions: vi.fn(async () => [{ id: "native-stored-7", title: "HERMES_STORED_TALK", startedAt: Date.now() - 60_000 }]),
+      external: () => undefined,
       command: vi.fn(async () => ({ type: "exec", output: "native" })),
       prompt: vi.fn(async () => {}), interrupt: vi.fn(async () => {}), dispose: vi.fn(async () => {}),
     } as unknown as HermesRuntime;
@@ -1494,6 +1496,27 @@ describe("Claude bot flow", () => {
     await bot.handleUpdate(textUpdate(3, "/status"));
     await waitFor(() => sent.some((entry) => entry.text?.includes("Model: opus")));
     expect(sent.map((entry) => entry.text).find((text) => text?.includes("Claude session:"))).toContain("Model: opus");
+  });
+
+  it("lists Claude's discovered models and selects the displayed number despite catalogue reordering", async () => {
+    const { bot, sent } = await createTestBot(tempDir);
+    const catalog = [
+      { value: "opus", displayName: "Opus", resolvedModel: "claude-opus-new", description: "" },
+      { value: "sonnet", displayName: "Sonnet", description: "" },
+      { value: "claude-new-catalogue-model", displayName: "New model", description: "" },
+    ];
+    mockClaude.setModelCatalog(catalog);
+    await bot.handleUpdate(textUpdate(1, "/new claude"));
+    await bot.handleUpdate(textUpdate(2, "/model"));
+    expect(sent.some(entry => entry.text?.includes("3. New model (claude-new-catalogue-model)"))).toBe(true);
+    mockClaude.setModelCatalog([...catalog].reverse());
+    await bot.handleUpdate(textUpdate(3, "/model 3"));
+    await waitFor(() => mockClaude.prompts.includes("/model claude-new-catalogue-model"));
+    await waitFor(() => sent.some(entry => entry.text === "mock reply to /model claude-new-catalogue-model"));
+    const count = mockClaude.prompts.length;
+    await bot.handleUpdate(textUpdate(4, "/model 99"));
+    expect(sent.at(-1)?.text).toContain("1 to 3");
+    expect(mockClaude.prompts).toHaveLength(count);
   });
 
   it("delivers every narration block exactly once when complete arrives promptly", async () => {
@@ -2553,6 +2576,7 @@ describe("Claude bot flow", () => {
 async function createTestBot(workspace: string, overrides: Partial<TeleCodeConfig> = {}, hermesRuntime?: HermesRuntime) {
   const config = { ...createConfig(workspace), ...overrides };
   const registry = new SessionRegistry(config);
+  if (hermesRuntime && !hermesRuntime.external) hermesRuntime.external = () => undefined;
   const bot = createBot(config, registry, { hermesRuntime });
   const sent: Array<{ method: string; text?: string }> = [];
   let messageId = 1;

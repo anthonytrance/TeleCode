@@ -87,6 +87,9 @@ async function main(): Promise<void> {
     if (!values["owner-chat"] || !values.file?.length || values.requested !== true) throw new Error("Use --owner-chat OWNER_JID --file LOCAL_FILE --requested only for attachments the owner explicitly asked to receive.");
     route = "/deliver"; method = "POST";
     body = { ownerChat: values["owner-chat"], files: values.file, caption: values.caption, requested: true };
+  } else if (command === "apply-approval") {
+    if (!values["owner-chat"] || !values.message) throw new Error("Use --owner-chat OWNER_JID --message ACTUAL_SIGNED_OWNER_MESSAGE_ID. This cannot create an approval.");
+    route = "/apply-approval"; method = "POST"; body = { ownerChat: values["owner-chat"], messageId: values.message };
   } else if (command === "confirm") {
     if (values.approved !== true || !positionals[1]) throw new Error("Confirm only after the owner approves the exact recipient and final text. Supply DRAFT_ID --approved.");
     route = "/confirm"; method = "POST"; body = { id: positionals[1], approved: true };

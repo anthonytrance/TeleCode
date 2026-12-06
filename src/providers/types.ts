@@ -61,6 +61,12 @@ export interface AgentSendPromptOptions {
   abortSignal?: AbortSignal;
 }
 
+export interface AgentPermissionChoice {
+  id: string;
+  label: string;
+  kind: string;
+}
+
 export type AgentProviderEvent =
   | {
       type: "assistant_text_delta";
@@ -88,6 +94,7 @@ export type AgentProviderEvent =
       requestId: string;
       prompt: string;
       choices?: string[];
+      permissionOptions?: AgentPermissionChoice[];
     }
   | {
       type: "user_question_requested";

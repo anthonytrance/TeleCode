@@ -8,7 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { WhatsAppAgent } from "../src/whatsapp/agent.js";
 import { validateWhatsAppConfig, type WhatsAppConfig } from "../src/whatsapp/config.js";
 import { GowaClient, safeMediaPath } from "../src/whatsapp/gowa.js";
-import { AGENT_PREFIX, parseWebhook, recipientJid, verifySignature } from "../src/whatsapp/policy.js";
+import { AGENT_PREFIX, isSendApproval, parseWebhook, recipientJid, verifySignature } from "../src/whatsapp/policy.js";
 import { WhatsAppService } from "../src/whatsapp/service.js";
 import { WhatsAppStore } from "../src/whatsapp/store.js";
 import { snapshotAttachment, verifyAttachment } from "../src/whatsapp/media.js";
@@ -31,6 +31,14 @@ function event(overrides: Record<string, unknown> = {}, envelope: Record<string,
 }
 
 describe("WhatsApp owner admission", () => {
+  it("recognizes complete conversational approvals without accepting questions or edits", () => {
+    for (const text of ["sure", "Sure!", "YES, PLEASE.", "okay", "go ahead", "ok, go ahead", "sounds good", "yes send it", "ja graag", "doe maar", "send it.", "Just send it for fuck sake", "please just send it"]) {
+      expect(isSendApproval(text), text).toBe(true);
+    }
+    for (const text of ["not sure", "sure?", "yes, but change the recipient", "okay don't send it", "go ahead with the changes", "she said sure", "send it tomorrow", "yes\nchange the link first"]) {
+      expect(isSendApproval(text), text).toBe(false);
+    }
+  });
   it("admits both equal owner routes and no other outgoing conversations", () => {
     expect(parseWebhook(event(), config())?.ownerChat).toBe(jid(owner));
     expect(parseWebhook(event({ chat_id: jid(account), from: jid(account), is_from_me: true }), config())?.ownerChat).toBe(jid(account));
@@ -211,6 +219,44 @@ describe("WhatsApp HTTP and delivery integration, simulated WhatsApp backend", (
       expect(f.sent).toEqual([{ phone: jid(stranger), message: "Telegram approved" }]);
     } finally { await f.close(); }
   });
+  it("consumes an already received signed owner approval without letting the caller invent one", async () => {
+    const f = await fixture();
+    try {
+      const draft = f.store.draft(jid(owner), jid(stranger), "Exact previously reviewed link");
+      f.store.markReviewed(String(draft.id));
+      // Model an approval admitted by signature verification but routed to an
+      // agent by an older parser. The recovery API receives only its real ID.
+      vi.spyOn(f.service, "accept").mockImplementationOnce((value) => {
+        const message = parseWebhook(value, f.cfg);
+        return message ? f.store.record(message) : false;
+      });
+      await f.webhook(event({ id: "RECORDED-OWNER-YES", body: "Just send it for fuck sake" }));
+      expect(f.sent.some((s) => s.phone === jid(stranger))).toBe(false);
+      expect((await f.call("/apply-approval", { ownerChat: jid(owner), messageId: "INVENTED", approved: true })).status).toBe(400);
+      expect((await f.call("/apply-approval", { ownerChat: jid(account), messageId: "RECORDED-OWNER-YES" })).status).toBe(400);
+      expect((await f.call("/apply-approval", { ownerChat: jid(owner), messageId: "RECORDED-OWNER-YES" }, false)).status).toBe(401);
+      const body = { ownerChat: jid(owner), messageId: "RECORDED-OWNER-YES" };
+      expect((await f.call("/apply-approval", body)).status).toBe(200);
+      expect((await f.call("/apply-approval", body)).status).toBe(200);
+      expect(f.sent.filter((s) => s.phone === jid(stranger))).toEqual([{ phone: jid(stranger), message: "Exact previously reviewed link" }]);
+    } finally { await f.close(); }
+  });
+  it("does not apply a recorded approval to a later preview or accept quoted assent", async () => {
+    const f = await fixture();
+    try {
+      const now = Date.now();
+      const earlier = parseWebhook(event({ id: "EARLIER-YES", body: "sure" }), f.cfg)!;
+      f.store.record(earlier);
+      const quote = parseWebhook(event({ id: "QUOTED-YES", body: "she said sure" }), f.cfg)!;
+      f.store.record(quote);
+      const draft = f.store.draft(jid(owner), jid(stranger), "Not reviewed when the approval arrived");
+      f.store.db.prepare("UPDATE drafts SET reviewed_at=? WHERE id=?").run(now + 2000, String(draft.id));
+      for (const messageId of ["EARLIER-YES", "QUOTED-YES"]) {
+        expect((await f.call("/apply-approval", { ownerChat: jid(owner), messageId })).status).toBe(400);
+      }
+      expect(f.sent.some((s) => s.phone === jid(stranger))).toBe(false);
+    } finally { await f.close(); }
+  });
   it("accepts plain-language approval only for one displayed draft in the same owner route", async () => {
     const f = await fixture();
     try {
@@ -224,6 +270,56 @@ describe("WhatsApp HTTP and delivery integration, simulated WhatsApp backend", (
       await f.service.idle();
       expect(f.sent.filter((s) => s.phone === jid(stranger))).toEqual([{ phone: jid(stranger), message: "Reviewed exact text" }]);
       expect(f.turns).toHaveLength(0);
+    } finally { await f.close(); }
+  });
+  it.each([false, true])("accepts a signed owner's sure for exactly one reviewed draft (core=%s)", async (core) => {
+    const f = await fixture();
+    f.agent.commandsOwnedByCore = core;
+    try {
+      const draft = await (await f.call("/draft", { ownerChat: jid(owner), to: stranger, text: "Only this reviewed link" })).json() as { id: string };
+      // A contact's or a different owner route's short reply grants nothing.
+      await f.webhook(event({ id: "CONTACT-SURE", from: jid(stranger), chat_id: jid(stranger), body: "sure" }));
+      await f.webhook(event({ id: "OTHER-OWNER-SURE", chat_id: jid(account), from: jid(account), is_from_me: true, body: "sure" }));
+      await f.service.idle();
+      expect(f.sent.some((s) => s.phone === jid(stranger))).toBe(false);
+      await f.webhook(event({ id: "OWNER-SURE", body: "Sure!" }));
+      await f.service.idle();
+      expect(f.store.getDraft(draft.id)?.status).toBe("sent");
+      expect(f.sent.filter((s) => s.phone === jid(stranger))).toEqual([{ phone: jid(stranger), message: "Only this reviewed link" }]);
+      // Duplicate events and subsequent acknowledgements cannot repeat the send.
+      await f.webhook(event({ id: "OWNER-SURE", body: "Sure!" }));
+      await f.webhook(event({ id: "AFTER-SEND", body: "yes" }));
+      await f.service.idle();
+      expect(f.sent.filter((s) => s.phone === jid(stranger))).toHaveLength(1);
+    } finally { await f.close(); }
+  });
+  it.each([false, true])("routes short acknowledgements normally without a recently reviewed draft (core=%s)", async (core) => {
+    const f = await fixture();
+    f.agent.commandsOwnedByCore = core;
+    try {
+      await f.webhook(event({ id: "NO-REVIEW", body: "sure" }));
+      await f.service.idle();
+      const draft = f.store.draft(jid(owner), jid(stranger), "Not yet reviewed");
+      await f.webhook(event({ id: "UNREVIEWED-YES", body: "yes" }));
+      await f.service.idle();
+      f.store.db.prepare("UPDATE drafts SET reviewed_at=? WHERE id=?").run(Date.now() - 31 * 60_000, String(draft.id));
+      await f.webhook(event({ id: "EXPIRED-GO-AHEAD", body: "go ahead" }));
+      await f.service.idle();
+      expect(f.turns.map((t) => t.text)).toEqual(["sure", "yes", "go ahead"]);
+      expect(f.sent.some((s) => s.phone === jid(stranger))).toBe(false);
+    } finally { await f.close(); }
+  });
+  it("requires choosing a draft for a brief approval when several are reviewed", async () => {
+    const f = await fixture();
+    try {
+      for (const text of ["First", "Second"]) {
+        const draft = f.store.draft(jid(owner), jid(stranger), text);
+        f.store.markReviewed(String(draft.id));
+      }
+      await f.webhook(event({ id: "AMBIGUOUS-SURE", body: "sure" }));
+      await f.service.idle();
+      expect(f.sent.some((s) => s.phone === jid(stranger))).toBe(false);
+      expect(f.sent.some((s) => s.message.includes("Several drafts"))).toBe(true);
     } finally { await f.close(); }
   });
   it("transcribes only authorized owner voice notes and passes owner images to the provider", async () => {
@@ -244,8 +340,9 @@ describe("WhatsApp HTTP and delivery integration, simulated WhatsApp backend", (
       expect(f.agent.run).toHaveBeenLastCalledWith(jid(owner), "Describe this", expect.any(Function), { imagePaths: ["private-fixture.png"] }, expect.any(String));
     } finally { await f.close(); }
   });
-  it("refuses ambiguous natural approvals and permits an explicit spoken approval for one reviewed draft", async () => {
+  it.each([false, true])("refuses ambiguous natural approvals and accepts a spoken sure for one reviewed draft (core=%s)", async (core) => {
     const f = await fixture();
+    f.agent.commandsOwnedByCore = core;
     try {
       const first = f.store.draft(jid(owner), jid(stranger), "First draft");
       const second = f.store.draft(jid(owner), jid(stranger), "Second draft");
@@ -256,8 +353,10 @@ describe("WhatsApp HTTP and delivery integration, simulated WhatsApp backend", (
       expect(f.sent.some((s) => s.message.includes("Several drafts"))).toBe(true);
       // Resolve the ambiguity by sending one exact draft, then approve the remaining one by voice.
       await f.service.sendDraft(String(first.id), jid(owner));
-      vi.spyOn(f.gowa, "download").mockResolvedValue({ path: "private-approval.ogg", mediaType: "audio" });
-      f.transcribe.mockResolvedValue({ text: "Send it.", backend: "faster-whisper", durationMs: 10 });
+      const audio = path.join(f.directory, "private-approval.ogg");
+      writeFileSync(audio, "mock owner voice approval");
+      vi.spyOn(f.gowa, "download").mockResolvedValue({ path: audio, mediaType: "audio" });
+      f.transcribe.mockResolvedValue({ text: "Sure, go ahead.", backend: "faster-whisper", durationMs: 10 });
       await f.webhook(event({ id: "VOICE-APPROVAL", body: "", audio: "media" }));
       await f.service.idle();
       expect(f.sent.filter((s) => s.phone === jid(stranger)).map((s) => s.message)).toEqual(["First draft", "Second draft"]);

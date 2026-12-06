@@ -477,6 +477,7 @@ describe("codex-state", () => {
             ],
           },
           { slug: "secret", display_name: "Secret", visibility: "hidden" },
+          { slug: "internal", display_name: "Internal", visibility: "hide" },
           { slug: "o3", display_name: "o3", visibility: "public" },
         ],
       }),

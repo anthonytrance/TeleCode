@@ -78,6 +78,52 @@ class FakeAppServerClient implements AppServerClientLike {
 }
 
 describe("AppServerSessionService", () => {
+  it("delivers asynchronous questions immediately without mixing them into final text", async () => {
+    const client = new FakeAppServerClient(method => {
+      if (method === "thread/start") return { thread: { id: "thread-q" } };
+      if (method === "turn/start") return { turn: { id: "turn-q" } };
+      throw new Error(method);
+    });
+    const service = await AppServerSessionService.create(createConfig(), { appServerClientFactory: () => client });
+    const onTextDelta = vi.fn(), onAgentEnd = vi.fn();
+    const turn = service.prompt("work", { onTextDelta, onAgentEnd, onToolStart: vi.fn(), onToolUpdate: vi.fn(), onToolEnd: vi.fn() });
+    await vi.waitFor(() => expect(client.requests.some(request => request.method === "turn/start")).toBe(true));
+    const question = { id: "q-1", type: "agentMessage", delivery: "async", phase: "final_answer", text: "A choice", questions: [{ title: "Which?", options: ["A", "B"] }] };
+    for (const method of ["item/started", "item/completed"]) client.emit({ method, params: { threadId: "thread-q", turnId: "turn-q", item: question } });
+    expect(onTextDelta).toHaveBeenCalledExactlyOnceWith("A choice", expect.objectContaining({ delivery: "async", questions: question.questions }));
+    expect(onAgentEnd).not.toHaveBeenCalled();
+    client.emit({ method: "item/completed", params: { turnId: "turn-q", item: { id: "final", type: "agentMessage", phase: "final_answer", text: "Finished." } } });
+    expect(onTextDelta).toHaveBeenLastCalledWith("Finished.", { phase: "final_answer" });
+    client.emit({ method: "turn/completed", params: { turn: { id: "turn-q", status: "completed" } } });
+    await turn; service.dispose();
+  });
+
+  it("waits for real answers to blocking questions, rejects foreign requests, and cancels on disposal", async () => {
+    const client = new FakeAppServerClient(method => {
+      if (method === "thread/start") return { thread: { id: "thread-q" } };
+      if (method === "turn/start") return { turn: { id: "turn-q" } };
+      throw new Error(method);
+    });
+    const service = await AppServerSessionService.create(createConfig(), { appServerClientFactory: () => client });
+    let answer!: (value: Record<string, { answers: string[] }>) => void;
+    let signal: AbortSignal | undefined;
+    const onUserInput = vi.fn(async request => { signal = request.signal; return new Promise<Record<string, { answers: string[] }>>(resolve => { answer = resolve; }); });
+    const turn = service.prompt("work", { onTextDelta: vi.fn(), onAgentEnd: vi.fn(), onToolStart: vi.fn(), onToolUpdate: vi.fn(), onToolEnd: vi.fn(), onUserInput });
+    await vi.waitFor(() => expect(client.requests.some(request => request.method === "turn/start")).toBe(true));
+    const request = { id: "q", method: "item/tool/requestUserInput", params: { threadId: "thread-q", turnId: "turn-q", questions: [{ id: "x", question: "Which?" }] } };
+    await expect(client.requestFromServer({ ...request, params: { ...request.params, threadId: "other" } })).rejects.toThrow("No active question handler");
+    const response = client.requestFromServer(request);
+    expect(onUserInput).toHaveBeenCalledOnce();
+    answer({ x: { answers: ["chosen"] } });
+    await expect(response).resolves.toEqual({ answers: { x: { answers: ["chosen"] } } });
+    const second = client.requestFromServer({ ...request, id: "q2" });
+    const stopped = expect(turn).rejects.toThrow("disposed");
+    service.dispose();
+    expect(signal?.aborted).toBe(true);
+    answer({}); await expect(second).rejects.toThrow("cancelled");
+    await stopped;
+  });
+
   it("releases earlier writers before starting or resuming a different thread", async () => {
     const { createClient, clients, owners } = createWriterHarness();
     const service = await AppServerSessionService.create(createConfig(), { appServerClientFactory: createClient });
@@ -119,6 +165,27 @@ describe("AppServerSessionService", () => {
     expect(owners.has("thread-1")).toBe(false);
     expect((await service.newThread()).threadId).toBe("thread-2");
     service.dispose();
+  });
+
+  it("waits for disposal to release a writer before another runtime resumes it", async () => {
+    const { createClient, clients, owners } = createWriterHarness();
+    const source = await AppServerSessionService.create(createConfig(), { appServerClientFactory: createClient });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const releaseWriters = clients[0].closed.getMockImplementation()!;
+    clients[0].closed.mockImplementationOnce(async () => { await gate; await releaseWriters(); });
+    source.dispose();
+    let finished = false;
+    const released = source.waitForRelease().then(() => { finished = true; });
+    await Promise.resolve();
+    expect(finished).toBe(false);
+    expect(owners.has("thread-1")).toBe(true);
+    release();
+    await released;
+    const destination = await AppServerSessionService.create(createConfig(), { deferThreadStart: true, appServerClientFactory: createClient });
+    expect((await destination.resumeThread("thread-1")).threadId).toBe("thread-1");
+    destination.dispose();
+    await destination.waitForRelease();
   });
 
   it("releases the parent writer after forking so another runtime can reopen it", async () => {

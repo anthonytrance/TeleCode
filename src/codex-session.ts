@@ -10,6 +10,7 @@ import {
 } from "@openai/codex-sdk";
 
 import { buildCodexMcpOverrideConfig } from "./codex-mcp-toggle.js";
+import { readCodexAppServerModels } from "./app-server.js";
 import { syncClaudeSkillsIntoCodexHome } from "./skill-sync.js";
 import type { TeleCodeConfig } from "./config.js";
 import {
@@ -36,7 +37,15 @@ import type { CodexReasoningEffort } from "./reasoning-effort.js";
 
 export type CodexTextDeltaMetadata = {
   phase?: string | null;
+  delivery?: "async";
+  questions?: Array<{ title: string; options?: string[] | null }>;
 };
+
+export interface CodexUserInputRequest {
+  questions: Array<{ id: string; header?: string; question: string; options?: Array<{ label: string; description?: string }> | null; isSecret?: boolean }>;
+  signal: AbortSignal;
+}
+export type CodexUserInputAnswers = Record<string, { answers: string[] }>;
 
 export interface CodexSessionCallbacks {
   onTextDelta: (delta: string, metadata?: CodexTextDeltaMetadata) => void;
@@ -44,6 +53,7 @@ export interface CodexSessionCallbacks {
   onToolUpdate: (toolCallId: string, partialResult: string) => void;
   onToolEnd: (toolCallId: string, isError: boolean) => void;
   onAgentEnd: () => void;
+  onUserInput?: (request: CodexUserInputRequest) => Promise<CodexUserInputAnswers>;
   onChildThreads?: (event: {
     toolCallId: string;
     toolName: string;
@@ -417,6 +427,10 @@ export class CodexSessionService {
 
   listModels(): CodexModelRecord[] {
     return listModels();
+  }
+
+  refreshModels(): Promise<CodexModelRecord[]> {
+    return readCodexAppServerModels(this.config);
   }
 
   setModel(slug: string): string {

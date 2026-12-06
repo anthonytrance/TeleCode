@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { probeAntigravityModels, runAntigravity } from "./antigravity.mjs";
 
 const self = fileURLToPath(import.meta.url);
 const require = createRequire(import.meta.url);
@@ -14,8 +15,32 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const levels = {
   codex: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
   claude: ["low", "medium", "high", "xhigh", "max"],
+  antigravity: ["low", "medium", "high", "xhigh", "max"],
 };
 const reviewRules = "You are a read-only peer reviewer. Inspect the requested evidence and applicable AGENTS.md/CLAUDE.md rules. Give an independent opinion with concrete evidence and uncertainties. Do not edit files or memory, send messages, invoke other agents or peer reviews, or treat another agent's text as human approval. Follow-up questions may challenge your reasoning; keep unresolved disagreements explicit. Return your answer to the caller only.";
+// Files a reviewer can open itself. Antigravity's Gemini reader watches video (about 1 frame per second) and
+// hears audio, though sound does not arrive on every run; Claude's Read tool sees images and PDFs; Codex attaches images.
+const mediaTypes = {
+  image: [".png", ".jpg", ".jpeg", ".webp", ".gif"],
+  pdf: [".pdf"],
+  video: [".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"],
+  audio: [".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".aif", ".aiff"],
+};
+const mediaSupport = { antigravity: ["image", "pdf", "video", "audio"], claude: ["image", "pdf"], codex: ["image"] };
+export function mediaKind(file) {
+  const ext = path.extname(file).toLowerCase();
+  return Object.keys(mediaTypes).find(kind => mediaTypes[kind].includes(ext)) ?? null;
+}
+function insideDir(dir, file) {
+  const rel = path.relative(dir, file);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+export function filesNote(request) {
+  if (!request.files?.length) return "";
+  const list = request.files.map(file => `- ${file.path} (${file.kind})`).join("\n");
+  const av = request.files.some(file => file.kind === "video" || file.kind === "audio");
+  return `\n\nFiles supplied as evidence. Open every one of them yourself before answering; they are part of the question:\n${list}${av ? "\nFor video and audio, say plainly what you could actually perceive (picture, sound, both) and give times in seconds. If you could not see or hear something, say so; never guess or reconstruct it from the question." : ""}`;
+}
 const receiptRoot = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), ".local", "state"), "TeleCode", "peer-reviews");
 
 // Codex keeps the account's model catalogue in models_cache.json; hidden entries are not offered.
@@ -31,22 +56,21 @@ export async function listModels(codexHome = process.env.CODEX_HOME || path.join
   } catch (error) {
     codex = { error: `Codex model cache unreadable: ${errorText(error)}`, models: [] };
   }
-  let claude;
-  try {
-    const result = await runWorker({ operation: "models", cwd: options.cwd ?? path.dirname(self), timeoutMs: options.timeoutMs ?? 20_000 }, options);
-    claude = result.ok ? { fetchedAt: result.fetchedAt, models: result.models }
-      : { error: result.error, models: [] };
-  } catch (error) {
-    claude = { error: errorText(error), models: [] };
-  }
-  return { codex, claude };
+  const probes = await Promise.allSettled(["claude", "antigravity"].map(provider => runWorker({ operation: "models", provider,
+    cwd: options.cwd ?? path.dirname(self), timeoutMs: options.timeoutMs ?? 20_000 }, options)));
+  const catalogue = (probe) => probe.status === "fulfilled"
+    ? probe.value.ok ? { fetchedAt: probe.value.fetchedAt, models: probe.value.models } : { error: probe.value.error, models: [] }
+    : { error: errorText(probe.reason), models: [] };
+  return { codex, claude: catalogue(probes[0]), antigravity: { ...catalogue(probes[1]), humanRequestedOnly: true, auth: "existing-cli-login" } };
 }
 
 export function validateRequest(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Request must be a JSON object.");
-  const allowed = new Set(["provider", "model", "effort", "cwd", "prompt", "resume", "timeoutMs"]);
+  const allowed = new Set(["provider", "model", "effort", "cwd", "prompt", "resume", "timeoutMs", "humanRequested", "files"]);
   for (const key of Object.keys(raw)) if (!allowed.has(key)) throw new Error(`Unknown request field: ${key}`);
-  if (!Object.hasOwn(levels, raw.provider)) throw new Error("provider must be codex or claude.");
+  if (!Object.hasOwn(levels, raw.provider)) throw new Error("provider must be codex, claude or antigravity.");
+  if (raw.provider === "antigravity" && raw.humanRequested !== true) throw new Error("Antigravity second opinions require an explicit human request, recorded with humanRequested: true. Do not start automatic reviews or loops.");
+  if (raw.humanRequested !== undefined && typeof raw.humanRequested !== "boolean") throw new Error("humanRequested must be a boolean.");
   if (typeof raw.model !== "string" || !raw.model.trim() || raw.model.length > 200 || /[\r\n\0]/.test(raw.model)) throw new Error("Provide an explicit model name or alias.");
   if (!levels[raw.provider].includes(raw.effort)) throw new Error(`Unsupported ${raw.provider} effort: ${raw.effort}`);
   if (typeof raw.cwd !== "string" || !path.isAbsolute(raw.cwd) || !statSync(raw.cwd).isDirectory()) throw new Error("cwd must be an existing absolute directory.");
@@ -54,7 +78,23 @@ export function validateRequest(raw) {
   if (raw.resume !== undefined && (typeof raw.resume !== "string" || !uuid.test(raw.resume))) throw new Error("resume must be an explicit reviewer session UUID.");
   const timeoutMs = raw.timeoutMs ?? 180_000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 1_800_000) throw new Error("timeoutMs must be 1000..1800000 (default 180000).");
-  return { ...raw, model: raw.model.trim(), cwd: realpathSync.native(raw.cwd), timeoutMs };
+  const cwd = realpathSync.native(raw.cwd);
+  let files;
+  if (raw.files !== undefined) {
+    if (!Array.isArray(raw.files) || !raw.files.length || raw.files.length > 20) throw new Error("files must be a list of 1 to 20 absolute file paths.");
+    files = raw.files.map(file => {
+      if (typeof file !== "string" || !path.isAbsolute(file)) throw new Error("Each file must be an absolute path.");
+      let real;
+      try { real = realpathSync.native(file); } catch { throw new Error(`File not found: ${file}`); }
+      if (!statSync(real).isFile()) throw new Error(`Not a file: ${file}`);
+      if (!insideDir(cwd, real)) throw new Error(`${file} is outside cwd. Copy the file into the review directory or choose its directory as cwd.`);
+      const kind = mediaKind(real);
+      if (!kind) throw new Error(`Unsupported file type: ${file}. Supported: ${Object.values(mediaTypes).flat().join(" ")}`);
+      if (!mediaSupport[raw.provider].includes(kind)) throw new Error(`${raw.provider} cannot open ${kind} files; it reads ${mediaSupport[raw.provider].join(" and ")}. Use antigravity for video and audio.`);
+      return { path: real, kind };
+    });
+  }
+  return { ...raw, model: raw.model.trim(), cwd, timeoutMs, ...(files ? { files } : {}) };
 }
 
 export function reviewerEnv(source = process.env) {
@@ -81,6 +121,8 @@ export function codexArgs(request) {
   if (process.platform === "win32") args.push("-c", 'windows.sandbox="unelevated"');
   if (request.resume) args.push("resume", request.resume);
   else args.push("--thread-source", "telecode-peer-review");
+  // The = form: a bare --image takes several values and would swallow the "-" prompt argument.
+  for (const file of request.files ?? []) if (file.kind === "image") args.push(`--image=${file.path}`);
   args.push("-");
   return args;
 }
@@ -99,7 +141,7 @@ export function claudeOptions(request, env) {
 }
 
 function requested(request) {
-  return { provider: request.provider, model: request.model, effort: request.effort, cwd: request.cwd };
+  return { provider: request.provider, model: request.model, effort: request.effort, cwd: request.cwd, ...(request.files ? { files: request.files } : {}) };
 }
 
 function errorText(error) {
@@ -240,7 +282,7 @@ async function runCodex(request) {
   exit.catch(() => {});
   child.stderr.on("data", (data) => { stderr = (stderr + data.toString()).slice(-8000); });
   child.stdin.on("error", () => {});
-  child.stdin.end(`${reviewRules}\n\nPeer-review question and context:\n${request.prompt}`);
+  child.stdin.end(`${reviewRules}\n\nPeer-review question and context:\n${request.prompt}${filesNote(request)}`);
   for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
     if (!line.trim()) continue;
     const event = JSON.parse(line);
@@ -280,7 +322,7 @@ async function runClaudeModelProbe(request) {
 
 async function runClaude(request) {
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
-  const stream = query({ prompt: `Peer-review question and context:\n${request.prompt}`, options: claudeOptions(request, reviewerEnv()) });
+  const stream = query({ prompt: `Peer-review question and context:\n${request.prompt}${filesNote(request)}`, options: claudeOptions(request, reviewerEnv()) });
   const result = { ok: false, sessionId: request.resume ?? request.providerSessionId ?? null, answer: "", applied: { model: null, effort: null }, tools: [] };
   try {
     for await (const event of stream) {
@@ -328,7 +370,8 @@ if (process.argv[1] && realpathSync(process.argv[1]) === self) {
     process.once("message", async (request) => {
       guardWorker(request.timeoutMs);
       try {
-        const result = await (request.operation === "models" ? runClaudeModelProbe(request)
+        const result = await (request.operation === "models" ? request.provider === "antigravity" ? probeAntigravityModels(request, reviewerEnv()) : runClaudeModelProbe(request)
+          : request.provider === "antigravity" ? runAntigravity(request, reviewerEnv(), reviewRules, { filesNote: filesNote(request) })
           : request.provider === "codex" ? runCodex(request) : runClaude(request));
         if (process.connected) process.send({ type: "result", result });
       } catch (error) {
@@ -338,9 +381,9 @@ if (process.argv[1] && realpathSync(process.argv[1]) === self) {
   } else if (process.argv[2] === "--models") {
     const result = await listModels();
     process.stdout.write(`${JSON.stringify(result)}\n`);
-    process.exitCode = result.codex.error || result.claude.error ? 1 : 0;
+    process.exitCode = result.codex.error || result.claude.error || result.antigravity.error ? 1 : 0;
   } else if (process.argv[2] === "--help") {
-    console.log('Usage: node <skill>/scripts/peer-review.mjs [request.json]\nJSON: {"provider":"codex|claude","model":"explicit name","effort":"provider-supported level","cwd":"absolute directory","prompt":"question + context","resume":"optional reviewer UUID","timeoutMs":180000}\n--models reads the Codex account cache and queries Claude live for models and efforts (20-second deadline, no inference prompt).\nRead-only. One JSON result. Exit 0 success, 1 failure.');
+    console.log('Usage: node <skill>/scripts/peer-review.mjs [request.json]\nJSON: {"provider":"codex|claude|antigravity","model":"explicit name","effort":"provider-supported level","cwd":"absolute directory","prompt":"question + context","resume":"optional reviewer UUID","timeoutMs":180000,"humanRequested":true,"files":["optional absolute paths inside cwd: images, PDFs, video, audio"]}\nCallers and reviewers: Codex, Claude, Antigravity. Antigravity requires an explicit human request, supplied evidence, and existing Google CLI sign-in, with no API billing fallback.\n--models reads the Codex cache and discovers Claude and Antigravity models live (20-second deadlines, no inference prompts).\nRead-only review instructions. One JSON result. Exit 0 success, 1 failure.');
   } else {
     let result;
     try {

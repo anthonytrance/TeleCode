@@ -63,16 +63,16 @@ describe("WhatsApp guests", () => {
     const gowa = new GowaClient(c, vi.fn(async () => { throw new Error("no network in this test"); }) as any, directory);
     const service = new WhatsAppService(c, store, gowa, make(true));
     try {
-      for (const [index, body] of ["send it", "/send 1", "hello"].entries()) {
+      for (const [index, body] of ["send it", "/send 1", "hello", "sure", "yes"].entries()) {
         expect(service.accept(event({ id: `G-${index}`, body }))).toBe(true);
       }
-      await vi.waitFor(() => expect(runs.map((run) => run.text).sort()).toEqual(["/send 1", "hello", "send it"]));
+      await vi.waitFor(() => expect(runs.map((run) => run.text).sort()).toEqual(["/send 1", "hello", "send it", "sure", "yes"]));
       expect(runs.every((run) => run.chat === jid(guest))).toBe(true);
       await expect(service.sendOwnerText(jid(stranger), "x", "k")).rejects.toThrow(/not authorized/);
       const legacy = new WhatsAppService(c, store, gowa, make(false));
       expect(legacy.accept(event({ id: "G-legacy", body: "hello" }))).toBe(true);
       await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(runs).toHaveLength(3);
+      expect(runs).toHaveLength(5);
       await legacy.close(); await service.close();
     } finally { store.close?.(); rmSync(directory, { recursive: true, force: true }); }
     }, 30_000);

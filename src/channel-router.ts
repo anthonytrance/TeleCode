@@ -13,6 +13,7 @@ export interface ChannelPort {
   authorize(): boolean;
   instructions: string;
   sendText(text: string, key: string): Promise<string>;
+  editText?(messageId: string, text: string): Promise<void>;
   sendDocument(file: string, name: string, key: string): Promise<string>;
   reactionsEnabled?(): boolean;
   setReactions?(enabled: boolean): void;
@@ -45,6 +46,7 @@ export class ChannelRouter {
   private readonly inputs = new WeakMap<object, ChannelInput>();
   private readonly payloadKeys = new WeakMap<object, string>();
   private readonly nativeIds = new Map<string, string>();
+  private readonly sentAt = new Map<string, number>();
   private readonly menus = new Map<number, ChannelMenu>();
   private nextMessage = 1;
   private nextUpdate = 1;
@@ -73,13 +75,26 @@ export class ChannelRouter {
       if (method === "editMessageReplyMarkup") return { ok: true, result: true } as any;
       let text = plainChannelText(String(data.text ?? ""), data.parse_mode);
       const buttons = (data.reply_markup?.inline_keyboard ?? []).flat().filter((b: any) => typeof b.callback_data === "string" && b.callback_data !== "noop_page");
-      const messageId = this.nextMessage++;
+      const messageId = method === "editMessageText" ? Number(data.message_id) : this.nextMessage++;
       if (buttons.length) {
         this.menus.set(chatId, { entries: buttons.map((b: any) => ({ label: b.text, data: b.callback_data })), messageId, expires: Date.now() + 10 * 60_000 });
         text += "\n\n" + buttons.map((b: any, i: number) => `${i + 1}. ${b.text}`).join("\n") + "\nReply with a button number to choose.";
       } else if (method === "sendMessage") this.menus.delete(chatId);
-      const nativeId = await port.sendText(text, key);
-      this.nativeIds.set(`${chatId}:${messageId}`, nativeId);
+      if (method === "editMessageText") {
+        const target = `${chatId}:${messageId}`;
+        const nativeId = this.nativeIds.get(target);
+        if (!nativeId || !port.editText) throw new Error(`The ${port.label} message cannot be edited.`);
+        // WhatsApp permits edits for 15 minutes. Continue in a new rolling
+        // message before that limit, preserving the internal edit handle.
+        if (port.kind === "whatsapp" && Date.now() - (this.sentAt.get(target) ?? Date.now()) >= 14 * 60_000) {
+          this.nativeIds.set(target, await port.sendText(text, key));
+          this.sentAt.set(target, Date.now());
+        } else await port.editText(nativeId, text);
+      } else {
+        const nativeId = await port.sendText(text, key);
+        this.nativeIds.set(`${chatId}:${messageId}`, nativeId);
+        this.sentAt.set(`${chatId}:${messageId}`, Date.now());
+      }
       return { ok: true, result: { message_id: messageId, date: Math.floor(Date.now() / 1000), chat: { id: chatId, type: "private" }, text } } as any;
     });
   }
@@ -138,9 +153,13 @@ export class ChannelRouter {
     if (!input) return text;
     const files = [...input.imagePaths ?? [], ...input.filePaths ?? []];
     const who = input.port.grant ? "Guest" : "Owner";
-    return { text: input.port.instructions + `\n\n${who} message:\n` + text,
+    return { text,
       imagePaths: input.imagePaths,
-      stagedFileInstructions: files.length ? `Original ${who.toLowerCase()} attachments on this computer:\n` + files.map((file) => JSON.stringify(file)).join("\n") : undefined };
+      // Providers derive automatic titles from the beginning of the user text.
+      // Keep transport instructions intact, after the actual request.
+      stagedFileInstructions: ["TeleCode channel context:\n" + input.port.instructions,
+        files.length ? `Original ${who.toLowerCase()} attachments on this computer:\n` + files.map((file) => JSON.stringify(file)).join("\n") : undefined,
+      ].filter(Boolean).join("\n\n") };
   }
 
   async sendDocument(api: Api, chatId: string | number, file: string, name = path.basename(file), options: Record<string, any> = {}): Promise<unknown> {

@@ -43,6 +43,18 @@ export class WhatsAppStore {
 
   eventKey(message: WhatsAppMessage): string { return `${message.chatId}:${message.id}`; }
 
+  recordedOwnerMessage(owner: string, id: string): { message: WhatsAppMessage; receivedAt: number } | undefined {
+    const row = this.db.prepare("SELECT message, received_at FROM events WHERE owner_chat=? AND json_extract(message, '$.id')=? LIMIT 1").get(owner, id);
+    return row ? { message: JSON.parse(String(row.message)) as WhatsAppMessage, receivedAt: Number(row.received_at) } : undefined;
+  }
+
+  reviewedDraftAt(owner: string, approvalTime: number): string {
+    const rows = this.db.prepare("SELECT id FROM drafts WHERE owner_chat=? AND status='draft' AND reviewed_at<=? AND reviewed_at>? ORDER BY reviewed_at DESC")
+      .all(owner, approvalTime, approvalTime - 30 * 60_000);
+    if (rows.length !== 1) throw new Error(rows.length ? "Several drafts were reviewed when that approval arrived." : "No pending draft was recently reviewed before that approval.");
+    return String(rows[0].id);
+  }
+
   next(chat: string): WhatsAppMessage | undefined {
     const row = this.db.prepare("SELECT message FROM events WHERE owner_chat=? AND status='pending' ORDER BY received_at, rowid LIMIT 1").get(chat);
     return row ? JSON.parse(String(row.message)) as WhatsAppMessage : undefined;
@@ -97,6 +109,11 @@ export class WhatsAppStore {
   }
 
   markReviewed(id: string): void { this.db.prepare("UPDATE drafts SET reviewed_at=? WHERE id=? AND status='draft'").run(Date.now(), id); }
+
+  hasRecentReviewedDraft(owner: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM drafts WHERE owner_chat=? AND status='draft' AND reviewed_at>? LIMIT 1")
+      .get(owner, Date.now() - 30 * 60_000);
+  }
 
   singleReviewedDraft(owner: string): string {
     const rows = this.db.prepare("SELECT id FROM drafts WHERE owner_chat=? AND status='draft' AND reviewed_at>? ORDER BY reviewed_at DESC")

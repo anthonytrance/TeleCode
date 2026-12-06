@@ -42,6 +42,9 @@ export interface TeleCodeConfig {
   enableTelegramLogin: boolean;
   enableTelegramReactions: boolean;
   enableClaudeProvider: boolean;
+  /** Auto-detected for the standard local install, or explicitly enabled by env. */
+  enableAntigravityProvider?: boolean;
+  antigravityMaxParallelTurns?: number;
   claudeBin: string;
   /** SDK-only override; omitted uses the executable bundled with the pinned SDK. */
   claudeSdkBin?: string;
@@ -109,6 +112,9 @@ export function loadConfig(): TeleCodeConfig {
     false,
   );
   const enableClaudeProvider = parseBooleanEnv(optionalString(process.env.ENABLE_CLAUDE_PROVIDER), false);
+  const antigravityBin = optionalString(process.env.ANTIGRAVITY_CLI_PATH) ?? (process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "agy", "bin", "agy.exe") : "");
+  const enableAntigravityProvider = parseBooleanEnv(optionalString(process.env.ENABLE_ANTIGRAVITY_PROVIDER), !!antigravityBin && existsSync(antigravityBin));
+  const antigravityMaxParallelTurns = parsePositiveIntegerEnv(optionalString(process.env.ANTIGRAVITY_MAX_PARALLEL_TURNS), 3, "ANTIGRAVITY_MAX_PARALLEL_TURNS");
   const claudeBin = optionalString(process.env.CLAUDE_BIN) ?? defaultClaudeBin();
   const claudeSdkBin = optionalString(process.env.CLAUDE_SDK_BIN);
   // Isolated config dir for TeleCode-spawned claude.exe. Pointing CLAUDE_CONFIG_DIR
@@ -195,6 +201,8 @@ export function loadConfig(): TeleCodeConfig {
     enableTelegramLogin,
     enableTelegramReactions,
     enableClaudeProvider,
+    enableAntigravityProvider,
+    antigravityMaxParallelTurns,
     claudeBin,
     claudeSdkBin,
     claudeConfigDir,

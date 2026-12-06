@@ -880,6 +880,121 @@ describe("parked drain background tasks", () => {
     }
   });
 
+  const snapshot = (...ids: string[]): SdkMessageLike => ({
+    type: "system", subtype: "background_tasks_changed", tasks: ids.map((task_id) => ({ task_id })),
+  });
+
+  async function parkedWatcher(run: (ctx: {
+    controlled: ReturnType<typeof controlledQuery>;
+    events: AgentProviderEvent[];
+    handle: () => ParkedQuery;
+    advance: (ms: number) => void;
+    settle: () => Promise<void>;
+  }) => Promise<void>): Promise<void> {
+    const controlled = controlledQuery();
+    controlled.push(initMessage);
+    controlled.push(snapshot("watcher-1"));
+    controlled.push(textMessage("STARTED"));
+    controlled.push(successResult("STARTED"));
+    const events: AgentProviderEvent[] = [];
+    let handle: ParkedQuery | undefined;
+    const realNow = Date.now.bind(Date);
+    let elapsed = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + elapsed);
+    try {
+      await collect(runClaudeSdkTurn({
+        ...taskParkOptions, parkIdleMs: 60_000, queryFn: controlled.queryFn,
+        inputController: new ClaudeSdkInputController(),
+        onParkedEvent: (event) => events.push(event),
+        onParkStateChanged: (parked, query) => { if (parked) handle = query; },
+      }));
+      await run({
+        controlled, events, handle: () => handle!,
+        advance: (ms) => { elapsed += ms; },
+        settle: () => waitUntil(() => controlled.isClosed() ||
+          (controlled.queuedCount() === 0 && controlled.waitingReaders() === 1)),
+      });
+    } finally {
+      handle?.close();
+      controlled.end();
+      clock.mockRestore();
+    }
+  }
+  const hasNotice = (events: AgentProviderEvent[]): boolean => events.some((event) =>
+    event.type === "assistant_message_complete" && event.text.startsWith("TeleCode notice:"));
+
+  it("waits past two hours for a watcher, then closes with a notice", async () => {
+    await parkedWatcher(async ({ controlled, events, advance, settle }) => {
+      advance(125 * 60_000);
+      controlled.push(snapshot("watcher-1"));
+      await settle();
+      expect(controlled.isClosed()).toBe(false);
+      expect(hasNotice(events)).toBe(false);
+      advance(10 * 60_000);
+      controlled.push(snapshot("watcher-1"));
+      await waitUntil(() => controlled.isClosed());
+      expect(hasNotice(events)).toBe(true);
+    });
+  });
+
+  it("restarts the window when a woken turn ends, so watchers can be chained", async () => {
+    await parkedWatcher(async ({ controlled, events, advance, settle }) => {
+      advance(125 * 60_000);
+      controlled.push({ type: "system", subtype: "task_notification", task_id: "watcher-1", status: "completed" });
+      controlled.push(snapshot("watcher-2"));
+      controlled.push(initMessage);
+      controlled.push(textMessage("NEXT WATCHER"));
+      await settle();
+      // The turn itself outlives the cap that started before it.
+      advance(20 * 60_000);
+      controlled.push(textMessage("STILL WORKING"));
+      await settle();
+      expect(controlled.isClosed()).toBe(false);
+      controlled.push(successResult("NEXT WATCHER"));
+      await settle();
+      advance(125 * 60_000);
+      controlled.push(snapshot("watcher-2"));
+      await settle();
+      expect(controlled.isClosed()).toBe(false);
+      expect(hasNotice(events)).toBe(false);
+      advance(10 * 60_000);
+      controlled.push(snapshot("watcher-2"));
+      await waitUntil(() => controlled.isClosed());
+      expect(hasNotice(events)).toBe(true);
+    });
+  });
+
+  it("does not cut off a working turn that keeps producing output", async () => {
+    await parkedWatcher(async ({ controlled, events, advance, settle }) => {
+      controlled.push({ type: "system", subtype: "session_state_changed", state: "running" });
+      await settle();
+      for (let step = 0; step < 4; step += 1) {
+        advance(60 * 60_000);
+        controlled.push(textMessage(`STEP ${step}`));
+        await settle();
+      }
+      expect(controlled.isClosed()).toBe(false);
+      expect(hasNotice(events)).toBe(false);
+    });
+  });
+
+  it("stays quiet when the session is stopped on purpose", async () => {
+    await parkedWatcher(async ({ controlled, events, handle }) => {
+      handle().close();
+      controlled.end();
+      await waitUntil(() => controlled.isClosed());
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(hasNotice(events)).toBe(false);
+    });
+  });
+
+  it("reports an unexpected CLI exit with a watcher still running", async () => {
+    await parkedWatcher(async ({ controlled, events }) => {
+      controlled.end();
+      await waitUntil(() => hasNotice(events));
+    });
+  });
+
   it("allows a delayed legacy text task notification to hand off to a model turn", async () => {
     const controlled = controlledQuery();
     controlled.push(initMessage);

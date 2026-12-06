@@ -1,5 +1,6 @@
 import {
   buildAppServerEnv,
+  readCodexAppServerModels,
   type AppServerClientOptions,
   CodexAppServerClient,
   DEFAULT_APP_SERVER_NOTIFICATION_OPTOUTS,
@@ -16,6 +17,7 @@ import {
 import {
   type CodexPromptInput,
   type CodexSessionCallbacks,
+  type CodexUserInputRequest,
   type CodexThreadGoal,
   type CodexThreadGoalSetParams,
   type CodexSessionInfo,
@@ -57,6 +59,8 @@ type AppServerThreadItem = {
   type: string;
   phase?: string | null;
   text?: string;
+  delivery?: "async";
+  questions?: Array<{ title: string; options?: string[] | null }> | null;
   command?: string;
   aggregatedOutput?: string | null;
   status?: string;
@@ -125,6 +129,8 @@ export class AppServerSessionService {
   private activeRunKind: ActiveRunKind | null = null;
   private activeTurnId: string | null = null;
   private activeCallbacks: CodexSessionCallbacks | null = null;
+  private readonly pendingQuestions = new Set<AbortController>();
+  private readonly deliveredAsyncQuestions = new Set<string>();
   private activeResolve: (() => void) | null = null;
   private activeReject: ((error: Error) => void) | null = null;
   private activeGoal: CodexThreadGoal | null = null;
@@ -369,6 +375,7 @@ export class AppServerSessionService {
 
     const threadId = this.currentThreadId;
     const turnId = this.activeTurnId;
+    for (const controller of this.pendingQuestions) controller.abort();
     const client = await this.getClient();
     let interruptError: unknown;
 
@@ -724,6 +731,10 @@ export class AppServerSessionService {
     return listModels();
   }
 
+  refreshModels(): Promise<CodexModelRecord[]> {
+    return readCodexAppServerModels(this.config);
+  }
+
   setModel(slug: string): string {
     this.ensureIdle("change model");
     const previousVendorId = this.currentVendor?.vendor.id ?? null;
@@ -823,10 +834,15 @@ export class AppServerSessionService {
   }
 
   dispose(): void {
+    this.rejectActiveRun(new Error("Codex session disposed."));
     this.closeClient();
     this.currentThreadId = null;
     this.activeThreadLaunchProfile = null;
     this.clearActiveRunState();
+  }
+
+  async waitForRelease(): Promise<void> {
+    await this.clientClosePromise;
   }
 
   private async getClient(): Promise<AppServerClientLike> {
@@ -973,6 +989,10 @@ export class AppServerSessionService {
       if (!item || !this.isActiveTurn(notification)) {
         return;
       }
+      if (item.type === "agentMessage" && (item.delivery === "async" || item.questions?.length) && (item.text || item.questions?.length)) {
+        this.handleCompletedItem(item, callbacks);
+        return;
+      }
       if (item.type === "commandExecution" && item.command) {
         this.lastCommandOutput.set(item.id, item.aggregatedOutput ?? "");
         callbacks.onToolStart(item.command, item.id);
@@ -1092,7 +1112,21 @@ export class AppServerSessionService {
     }
   }
 
-  private handleServerRequest(request: AppServerServerRequest): JsonValue | undefined {
+  private async handleServerRequest(request: AppServerServerRequest): Promise<JsonValue | undefined> {
+    if (request.method === "item/tool/requestUserInput") {
+      const params = request.params as { threadId?: string; turnId?: string; questions?: CodexUserInputRequest["questions"] } | undefined;
+      if (params?.threadId !== this.currentThreadId || params.turnId !== this.activeTurnId || !params.questions?.length || !this.activeCallbacks?.onUserInput) {
+        throw new Error("No active question handler for this Codex turn.");
+      }
+      const controller = new AbortController();
+      this.pendingQuestions.add(controller);
+      try {
+        const answers = await this.activeCallbacks.onUserInput({ questions: params.questions, signal: controller.signal });
+        if (controller.signal.aborted) throw new Error("Question cancelled.");
+        return { answers };
+      }
+      finally { this.pendingQuestions.delete(controller); }
+    }
     const response = safeAppServerServerRequestResponse(request.method);
     if (response === undefined) {
       return undefined;
@@ -1111,6 +1145,12 @@ export class AppServerSessionService {
 
   private handleCompletedItem(item: AppServerThreadItem, callbacks: CodexSessionCallbacks): void {
     if (item.type === "agentMessage") {
+      if (item.delivery === "async" || item.questions?.length) {
+        if (this.deliveredAsyncQuestions.has(item.id)) return;
+        this.deliveredAsyncQuestions.add(item.id);
+        callbacks.onTextDelta(item.text ?? "", { delivery: "async", questions: item.questions ?? undefined, phase: item.phase });
+        return;
+      }
       const phase = normalizeAgentMessagePhase(item.phase);
       const phaseKey = phase ?? "";
       const nextText = item.text ?? "";
@@ -1187,8 +1227,9 @@ export class AppServerSessionService {
   }
 
   private isActiveTurn(notification: AppServerNotification): boolean {
-    const params = notification.params as { turnId?: unknown } | undefined;
-    return typeof params?.turnId === "string" && params.turnId === this.activeTurnId;
+    const params = notification.params as { turnId?: unknown; threadId?: unknown } | undefined;
+    return typeof params?.turnId === "string" && params.turnId === this.activeTurnId
+      && (params.threadId === undefined || params.threadId === this.currentThreadId);
   }
 
   private resolveActiveRun(): void {
@@ -1206,6 +1247,9 @@ export class AppServerSessionService {
   }
 
   private clearActiveRunState(): void {
+    for (const controller of this.pendingQuestions) controller.abort();
+    this.pendingQuestions.clear();
+    this.deliveredAsyncQuestions.clear();
     this.clearGoalIdleTimeout();
     this.activeRunKind = null;
     this.activeTurnId = null;

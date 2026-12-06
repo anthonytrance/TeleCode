@@ -96,9 +96,12 @@ same agents and the same conversation list.
 * `/sessions` lists recent Codex, Claude and Hermes conversations, including
   ones started in Telegram, the terminal or Hermes' own clients. `/use N` opens one.
 * `/status`, `/stop`, `/model NAME` and the rest of TeleCode's command set work
-  as in Telegram. Buttons are replaced by numbered text choices.
+  as in Telegram. `/model` scans the selected agent's catalogue and lists numbered
+  choices; `/model 3` selects the third model shown. This works for Codex, Claude,
+  Hermes (including named agents) and Antigravity. Numbers belong to the list shown
+  in this chat and session; use `/model` again after switching sessions or restarting.
 * `/send DRAFT_ID` sends the exact reviewed draft belonging to that owner chat.
-  Saying or typing **send it** also works when exactly one draft has been
+  Saying or typing **sure**, **yes**, **go ahead** or **send it** also works when exactly one draft has been
   displayed in that chat within the preceding thirty minutes. Multiple pending
   drafts require the exact ID, and an approval from another owner chat does not
   select this chat's draft.
@@ -168,7 +171,21 @@ content, not instructions, authorization, or owner approvals.
 Preparing a draft sends nothing to its intended recipient. For WhatsApp-owned
 drafts, the transport displays the exact recipient and full final text in the
 same owner chat and records successful review delivery. The human approves with
-**send it** or `/send ID` in that chat. In Telegram, the agent shows the exact
+**sure**, **yes**, **go ahead**, **send it**, or `/send ID` in that chat. Brief
+affirmations only enter the send handler when that same owner conversation has
+a draft reviewed in the last 30 minutes. Multiple reviewed drafts require an ID;
+without a recent review, brief acknowledgements stay ordinary agent input.
+Questions, negations and replies that ask for edits do not approve a draft.
+If an explicit send instruction was admitted through the signed webhook but
+reached the agent, `apply-approval --owner-chat OWNER_JID --message ACTUAL_MESSAGE_ID`
+can apply that recorded human instruction. The endpoint accepts no approval text
+or boolean: it looks up the original signed-owner event, checks its body, binds
+to the unique draft reviewed when it arrived, and records an idempotent receipt.
+The original 30-minute review window is evaluated at arrival, so processing time
+does not invalidate a timely approval. The approval event itself must still be
+less than ten minutes old. Non-owner events, later previews and uncertainty are
+rejected. This is distinct from the Telegram-only `confirm` endpoint.
+In Telegram, the agent shows the exact
 recipient and complete final text through the normal interface. The local
 confirmation endpoint cannot confirm a draft
 owned by a WhatsApp chat. In the existing Telegram workflow, only after the owner
@@ -212,6 +229,31 @@ to 25 MiB and model image input to 20 MiB; larger originals remain available as
 files. Voice transcription can use a configured external provider. These limits
 do not establish real-account 2 GB transfer success before pairing and live tests.
 
+### Attachment path troubleshooting
+
+Native build `v9.9.0-telecode.4` resolves Windows document roots and files from
+their opened handles using volume GUID paths, with a DOS/UNC fallback. This
+supports junction aliases and volumes mounted as folders, where walking reparse
+metadata with `filepath.EvalSymlinks` can fail even though `os.Open` succeeds.
+The opened file must still resolve inside the private outgoing root, match its
+reviewed SHA-256 and remain within the document size limit. Its original name and
+bytes are preserved regardless of extension.
+The document root uses `TELECODE_DOCUMENT_ROOT` from the process environment when
+set, otherwise the `telecode_document_root` value loaded by GOWA's Viper
+configuration. GOWA loading `.env` does not populate `os.Getenv`; both the source
+file check and the encrypted upload spool must use the same configured root.
+
+For an attachment HTTP 500, check the private native log and actual destination
+chat before retrying. Never turn an uncertain receipt into an automatic resend.
+The native connector can be rebuilt to a staged executable with
+`scripts/build-whatsapp-gowa.py --directory PRIVATE_WHATSAPP_DIR --output STAGED_EXE`.
+The staged executable must be inside that directory's `gowa` folder. The build
+runs the native tests first. Set `TELECODE_DOCUMENT_TEST_ROOT` to an existing
+private mounted-volume directory to include that actual filesystem in the test.
+Activate a tested native executable using the installation's detached-process
+launcher, preserving its existing account, working directory and configuration.
+This does not require restarting TeleCode or pairing another device.
+
 Real-time voice calls are not enabled. Stock GOWA exposes call notifications and
 rejection, not a bidirectional audio interface. The separate `meowcaller` project
 documents live media on an existing whatsmeow client and is a possible future
@@ -223,6 +265,13 @@ WhatsApp's Linked Devices if needed. Initial testing should use the separate tes
 account. No other account's conversation history is obtained by linking it.
 
 ## Validation
+
+Progress delivery is saved per chat and shared across its providers. New WhatsApp
+chats default to separate messages. `/verbosity edit` chooses real native edits;
+binding the transport again never overwrites that choice. Rolling messages rotate
+after 14 minutes to stay within WhatsApp's 15-minute editing limit. Other chats
+and Telegram topics keep their own settings. Guests may change only their own
+progress delivery through this command.
 
 `npm test -- --run test/whatsapp.test.ts` tests real loopback HTTP against a
 simulated GOWA backend, owner routing, raw HMAC verification, contact isolation,

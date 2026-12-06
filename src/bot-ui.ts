@@ -14,7 +14,9 @@ export function renderHelpMessage(): DualText {
       title: "🔀 Providers",
       commands: [
         ["/provider", "Show active provider for this context"],
-        ["/provider codex|claude|hermes", "Set the default provider"],
+        ["/provider codex|claude|hermes|antigravity", "Set the default provider"],
+        ["/antigravity", "Switch to Antigravity, then use /help for its controls"],
+        ["/agy <prompt>", "Switch to Antigravity and send a request"],
         ["/claude", "Switch this context to Claude Code"],
         ["/claude <prompt>", "Run one Claude prompt (and switch)"],
         ["/codex", "Switch this context back to Codex"],
@@ -92,7 +94,7 @@ export function renderHelpMessage(): DualText {
         ["/launch_profiles", "Select launch profile"],
         ["/launch_profiles <id>", "Set launch profile"],
         ["/model", "View & change model"],
-        ["/model <slug>", "Set model, e.g. 5.5"],
+        ["/model <number or name>", "Select a model from the provider catalogue"],
         ["/effort", "Set reasoning effort"],
         ["/effort <level>", "Set effort"],
       ],
@@ -245,7 +247,17 @@ export function formatSessionLabel(
 }
 
 export function cleanSessionTitle(title: string): string {
-  let normalized = title.replace(/\s+/g, " ").trim();
+  let normalized = title.trim();
+  // Recover the request from older WhatsApp prompts and discard truncated
+  // automatic titles containing only the transport preamble.
+  if (/^(?:Trusted )?TeleCode transport context:/i.test(normalized)) {
+    const boundary = /\b(?:Owner|Guest) message(?: follows)?:\s*/i.exec(normalized);
+    normalized = boundary ? normalized.slice(boundary.index + boundary[0].length) : "";
+  }
+  normalized = normalized
+    .replace(/\r?\n\s*TeleCode channel context:[\s\S]*$/, "")
+    .replace(/\r?\n\s*Output files:\s*write any files the user should receive to\s+[^\r\n]*[\\/]out\b[^\r\n]*\s*$/i, "")
+    .replace(/\s+/g, " ").trim();
   const outputFilesPrefix =
     /^Output files:\s*write any files the user should receive to\s+.*?[\\/]out\b\s*/i;
   normalized = normalized.replace(outputFilesPrefix, "").trim();
@@ -275,9 +287,11 @@ export function deriveSessionTitle(title: string, maxLength = 72): string {
 
   normalized = normalized
     .replace(/^(?:hello|hi|hey)(?: there)?[,.!:\s-]*/i, "")
+    .replace(/^you(?:['’]ve| have) done this before[,\s]+(?:but\s+)?/i, "")
     .replace(/^(?:please\s+|can you(?: please)?\s+|could you(?: please)?\s+|would you(?: please)?\s+)/i, "")
     .replace(/^i(?:['’]d| would) like (?:you )?to\s+/i, "")
     .replace(/^i (?:want|need) (?:you )?to\s+/i, "")
+    .replace(/^try (?:and|to)\s+/i, "")
     .replace(
       /^there(?:['’]s| is) (?:another |a |an )?(?:problem|issue) (?:with|in) [^,]{1,100},\s*(?:which is that\s+)?(?:the\s+)?/i,
       "",

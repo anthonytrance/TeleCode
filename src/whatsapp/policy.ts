@@ -3,8 +3,19 @@ import type { WhatsAppConfig } from "./config.js";
 
 export const AGENT_PREFIX = "TeleCode:\n";
 
+function approvalText(text: string): string {
+  return text.normalize("NFKC").trim().toLowerCase().replace(/\s+/gu, " ").replace(/[.!\u2026]+$/gu, "").trim();
+}
+
+/** Explicit send instructions remain meaningful even when no draft is pending. */
+export function isExplicitSendApproval(text: string): boolean {
+  return /^(?:please,? )?(?:just )?(?:send it|send that|send the message|send the draft|go ahead and send it|stuur maar|verstuur het)(?: please| for (?:fuck(?:'s|s)? sake|goodness sake|god's sake|heaven's sake))?$/u.test(approvalText(text));
+}
+
+/** Short replies count only in the service's recently reviewed draft context. */
 export function isSendApproval(text: string): boolean {
-  return /^(?:send it|send that|send the message|send the draft|go ahead and send it|stuur maar|verstuur het)[.!]?$/iu.test(text.trim());
+  if (isExplicitSendApproval(text)) return true;
+  return /^(?:sure|sure thing|yes|yeah|yep|yup|ok|okay|absolutely|certainly|of course|sounds good|looks good|that's fine|go ahead|do it|ja|ja graag|ja hoor|zeker|zeker weten|prima|akkoord|doe maar|is goed)(?:,? (?:please|go ahead|send it|send that|send the message|send the draft|do it|go ahead and send it))?$/u.test(approvalText(text));
 }
 
 export interface WhatsAppMessage {

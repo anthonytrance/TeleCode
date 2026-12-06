@@ -195,6 +195,23 @@ describe("bot-ui", () => {
       expect(cleanSessionTitle("Install Hermes agent")).toBe("Install Hermes agent");
     });
 
+    it("recovers legacy WhatsApp requests and hides truncated transport titles", () => {
+      for (const boundary of ["Owner message:", "Owner message follows:", "Guest message:"]) {
+        expect(cleanSessionTitle(`Trusted TeleCode transport context: instructions\n\n${boundary}\nBook a GP appointment\n\nOutput files: write any files the user should receive to C:\\temp\\out`))
+          .toBe("Book a GP appointment");
+      }
+      expect(cleanSessionTitle("Trusted TeleCode transport context: this authorized owner is speaking")).toBe("");
+      expect(cleanSessionTitle("TeleCode transport context: guest instructions\n\nGuest message:\nEdit this video"))
+        .toBe("Edit this video");
+    });
+
+    it("keeps channel and output metadata out of new session titles", () => {
+      expect(cleanSessionTitle("Book a GP appointment\n\nTeleCode channel context:\nOwner rules\n\nOriginal owner attachments: file.pdf"))
+        .toBe("Book a GP appointment");
+      expect(cleanSessionTitle("Book a GP appointment\n\nOutput files: write any files the user should receive to /tmp/out"))
+        .toBe("Book a GP appointment");
+    });
+
     it("removes output-file preamble", () => {
       expect(
         cleanSessionTitle(
@@ -220,6 +237,10 @@ describe("bot-ui", () => {
   });
 
   describe("deriveSessionTitle", () => {
+    it("uses the doctor's booking request after a reminder about previous work", () => {
+      expect(deriveSessionTitle("You’ve done this before, but I want to try and book another appointment with my doctor at Medi-Astrid."))
+        .toBe("Book another appointment with my doctor at Medi-Astrid");
+    });
     it("turns the weather session prompt into a concise topic", () => {
       const title = deriveSessionTitle(
         "Hello there, I actually made a cloud worker account and I’m working on the weather app that gives me detailed observations from the area that I’m in in the world, and I want to improve it.",

@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { tsImport } from "tsx/esm/api";
+import { ModelPicker } from "../model-picker.js";
 
 export interface HermesEvent { type: string; session_id?: string; admission_id?: string; seq?: number; replay_epoch?: string; payload?: Record<string, any> }
 export interface HermesRpc {
@@ -19,14 +20,40 @@ export interface HermesRpc {
 
 export interface HermesSessionRow { id: string; title: string; source?: string; startedAt?: number; messageCount?: number; model?: string }
 
-/** Named Hermes agents (profiles) installed on this host, without the default agent. */
+/** A Hermes agent that runs outside this account's Hermes install, for example in a
+ * sandboxed Windows account. `attach` is the command that prints its gateway grant
+ * (in place of `hermes gateway attach --json`). Such an agent cannot read this
+ * account's files: its sessions work under `workspace`, attachments are copied into
+ * `inbox` for it, and files for the user are collected from `outbox`. */
+export interface ExternalHermesAgent { attach: string[]; workspace: string; inbox: string; outbox: string }
+
+/** External agents by name, from TELECODE_HERMES_AGENTS or HERMES_HOME/telecode-agents.json. */
+export function externalHermesAgents(): Record<string, ExternalHermesAgent> {
+  const file = process.env.TELECODE_HERMES_AGENTS || path.join(process.env.HERMES_HOME || path.join(homedir(), ".hermes"), "telecode-agents.json");
+  if (!existsSync(file)) return {};
+  const agents: Record<string, ExternalHermesAgent> = {};
+  for (const [name, value] of Object.entries(JSON.parse(readFileSync(file, "utf8")) as Record<string, any>)) {
+    const folders = [value?.workspace, value?.inbox, value?.outbox];
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) || !Array.isArray(value?.attach) || !value.attach.length ||
+        value.attach.some((part: unknown) => typeof part !== "string") || folders.some((folder) => typeof folder !== "string" || !path.isAbsolute(folder))) {
+      throw new Error(`Invalid external Hermes agent "${name}" in ${file}.`);
+    }
+    agents[name] = { attach: value.attach, workspace: path.resolve(value.workspace), inbox: path.resolve(value.inbox), outbox: path.resolve(value.outbox) };
+  }
+  return agents;
+}
+
+/** Named Hermes agents on this host (profiles and external agents), without the default agent. */
 export function hermesProfiles(): string[] {
   const installation = discoverHermes();
   if (!installation) return [];
+  let names: string[] = [];
+  try { names = Object.keys(externalHermesAgents()); } catch { /* reported when the agent is used */ }
   try {
-    return readdirSync(path.join(installation.home, "profiles"), { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(entry.name)).map((entry) => entry.name).sort();
-  } catch { return []; }
+    names.push(...readdirSync(path.join(installation.home, "profiles"), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(entry.name)).map((entry) => entry.name));
+  } catch { /* no profiles folder */ }
+  return [...new Set(names)].sort();
 }
 
 export function discoverHermes(): { home: string; cli: string; sdk: string } | undefined {
@@ -37,11 +64,15 @@ export function discoverHermes(): { home: string; cli: string; sdk: string } | u
 }
 
 export class HermesRuntime {
+  private readonly modelPicker = new ModelPicker();
   private connection?: Promise<HermesRpc>;
   private readonly attached = new Set<string>();
+  private readonly generations = new Map<string, number>();
   /** `profile` selects a named Hermes agent (`hermes -p NAME`), which has its own
    * gateway, config, skills and tool permissions. Undefined means the default agent. */
-  constructor(private readonly factory?: () => Promise<HermesRpc>, readonly profile?: string) {}
+  constructor(private readonly factory?: () => Promise<HermesRpc>, readonly profile?: string, private readonly sandbox?: ExternalHermesAgent) {}
+  /** Set when this agent runs outside this account's Hermes install. */
+  external(): ExternalHermesAgent | undefined { return this.sandbox ?? (this.profile && !this.factory ? externalHermesAgents()[this.profile] : undefined); }
   available(): boolean { return !!this.factory || !!discoverHermes(); }
   /** Whether a gateway connection has been made (or is being made). */
   connected(): boolean { return !!this.connection; }
@@ -75,12 +106,14 @@ export class HermesRuntime {
         return error.message;
       },
       connect: async () => {
-        const args = [...(this.profile ? ["-p", this.profile] : []), "gateway", "attach", "--json"];
-        const { stdout } = await promisify(execFile)(installation.cli, args, {
-          env: { ...process.env, HERMES_HOME: installation.home }, windowsHide: true, timeout: 30_000, maxBuffer: 256 * 1024,
+        const external = this.external();
+        const [command, ...args] = external ? external.attach : [installation.cli, ...(this.profile ? ["-p", this.profile] : []), "gateway", "attach", "--json"];
+        const { stdout } = await promisify(execFile)(command, args, {
+          env: { ...process.env, HERMES_HOME: installation.home }, windowsHide: true, timeout: 40_000, maxBuffer: 256 * 1024,
         }).catch((error: any) => {
           const detail = String(error?.stderr || error?.message || "").trim().split(/\r?\n/).pop();
-          throw new Error(`Hermes agent ${this.profile ?? "default"} has no running gateway${detail ? ` (${detail})` : ""}. Start it with: hermes${this.profile ? ` -p ${this.profile}` : ""} gateway start`);
+          throw new Error(`Hermes agent ${this.profile ?? "default"} has no running gateway${detail ? ` (${detail})` : ""}.` +
+            (external ? "" : ` Start it with: hermes${this.profile ? ` -p ${this.profile}` : ""} gateway start`));
         });
         const grant = JSON.parse(stdout.trim());
         const url = new URL(grant.url);
@@ -128,15 +161,35 @@ export class HermesRuntime {
     if (this.attached.has(id)) return;
     await (await this.client()).request("session.resume", { session_id: id, omit_messages: true }); this.attached.add(id);
   }
-  async command(id: string, command: string): Promise<{ type?: string; output?: string; message?: string; notice?: string }> {
+  async command(id: string, command: string, pickerKey = id): Promise<{ type?: string; output?: string; message?: string; notice?: string }> {
     const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(command.trim());
     if (!match) throw new Error("Invalid Hermes command.");
-    const client = await this.client(), name = match[1].toLowerCase(), arg = match[2]?.trim() ?? "";
+    const client = await this.client(), name = match[1].toLowerCase();
+    let arg = match[2]?.trim() ?? "";
     if (name === "model") {
       if (!arg) {
-        const info = await client.request("session.info", { session_id: id });
-        return { type: "exec", output: `Model: ${info.model ?? "Hermes default"}\nProvider: ${info.provider ?? "Hermes default"}\nUse /model MODEL to change this session.` };
+        const info = await client.request("model.options", { session_id: id, include_unconfigured: false, refresh: true }, 60_000);
+        const choices: Array<{ value: string; label: string }> = [];
+        for (const provider of Array.isArray(info.providers) ? info.providers : []) {
+          if (typeof provider.slug !== "string" || provider.authenticated === false) continue;
+          for (const model of Array.isArray(provider.models) ? provider.models : []) {
+            if (typeof model !== "string" || !model || provider.unavailable_models?.includes(model)) continue;
+            // Keep the catalogue's endpoint too, including duplicate model IDs
+            // offered by different configured providers. This is native /model
+            // syntax passed to session.mutate, never a shell command.
+            const value = `${JSON.stringify(model)} --provider ${JSON.stringify(provider.slug)}`;
+            if (!choices.some(choice => choice.value === value)) choices.push({ value, label: `${model} (${provider.name || provider.slug})` });
+          }
+        }
+        this.modelPicker.show(pickerKey, id, choices.map(choice => choice.value));
+        return { type: "exec", output: [
+          `Model: ${info.model || "Hermes default"}`, `Provider: ${info.provider || "Hermes default"}`,
+          ...choices.map((choice, index) => `${index + 1}. ${choice.label}`),
+          ...(!choices.length ? ["Hermes returned no selectable models for its configured providers."] : []),
+          "Use /model NUMBER or /model NAME to change this session.",
+        ].join("\n") };
       }
+      arg = this.modelPicker.resolveNumber(pickerKey, id, arg) ?? arg;
       const snapshot = await client.request("session.resume", { session_id: id, omit_messages: true });
       if (!Number.isSafeInteger(snapshot.revision) || !Number.isSafeInteger(snapshot.execution_generation)) throw new Error("Hermes did not return the model-change revision fence.");
       const result = await client.request("session.mutate", { session_id: id, request_id: randomUUID(), operation: "model",
@@ -155,9 +208,42 @@ export class HermesRuntime {
   async history(id: string): Promise<any> { return (await this.client()).request("session.history", { session_id: id, limit: 12 }); }
   async interrupt(id: string): Promise<void> { await (await this.client()).request("session.interrupt", { session_id: id }); }
 
-  async prompt(id: string, text: string, emit: (text: string, final: boolean) => Promise<void>, inputId: string = randomUUID()): Promise<void> {
+  async steer(id: string, text: string): Promise<"redirected" | "queued" | "rejected"> {
+    const trimmed = text.trim();
+    if (!trimmed) return "rejected";
     const client = await this.client();
-    let receipt: any, terminal = false, delivery = Promise.resolve();
+    let generation = this.generations.get(id);
+    if (typeof generation !== "number") {
+      const snapshot = await client.request("session.resume", { session_id: id, omit_messages: true }).catch(() => undefined);
+      if (typeof snapshot?.execution_generation === "number") generation = snapshot.execution_generation;
+    }
+    if (typeof generation !== "number") return "rejected";
+    const call = async (method: "session.redirect" | "session.steer", gen: number) => {
+      try {
+        return await client.request(method, { session_id: id, text: trimmed, execution_generation: gen });
+      } catch (error: any) {
+        const fresh = typeof error?.data?.execution_generation === "number" ? error.data.execution_generation : undefined;
+        if (fresh !== undefined && fresh !== gen) {
+          this.generations.set(id, fresh);
+          return await client.request(method, { session_id: id, text: trimmed, execution_generation: fresh });
+        }
+        throw error;
+      }
+    };
+    const redirected = await call("session.redirect", generation);
+    if (redirected?.status === "redirected") return "redirected";
+    if (redirected?.status === "queued") return "queued";
+    if (redirected?.status === "rejected" && redirected?.delivered === false) {
+      const gen = this.generations.get(id) ?? generation;
+      const steered = await call("session.steer", gen);
+      if (steered?.status === "queued") return "queued";
+    }
+    return "rejected";
+  }
+
+  async prompt(id: string, text: string, emit: (text: string, final: boolean, kind?: "question") => Promise<void>, inputId: string = randomUUID()): Promise<void> {
+    const client = await this.client();
+    let receipt: any, terminal = false, delivery = Promise.resolve(), deltaText = "";
     const early: HermesEvent[] = [], seen = new Set<string>();
     let resolve!: () => void, reject!: (error: unknown) => void;
     const completion = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
@@ -170,13 +256,26 @@ export class HermesRuntime {
       if (event.seq !== undefined && seen.has(key)) return;
       if (event.seq !== undefined) seen.add(key);
       const payload = event.payload ?? {};
-      if (event.type === "message.interim" && typeof payload.text === "string" && payload.text.trim()) delivery = delivery.then(() => emit(payload.text, false));
+      if (event.type === "message.delta") {
+        const chunk = payload.text !== undefined ? payload.text : payload.delta;
+        if (typeof chunk === "string") deltaText += chunk;
+        else if (chunk === null) {
+          const segment = deltaText.trim();
+          deltaText = "";
+          if (segment) delivery = delivery.then(() => emit(segment, false));
+        }
+      }
+      if (event.type === "message.interim" && typeof payload.text === "string" && payload.text.trim()) {
+        if (deltaText.trim() === payload.text.trim()) deltaText = "";
+        delivery = delivery.then(() => emit(payload.text, false));
+      }
       if (event.type === "approval.request" || event.type === "clarify.request") {
         const question = payload.description || payload.question || payload.command || "Hermes is waiting for your input.";
-        delivery = delivery.then(() => emit(String(question), false));
+        delivery = delivery.then(() => emit(String(question), false, "question"));
       }
       if (event.type === "message.complete") {
         terminal = true;
+        deltaText = "";
         if (payload.status && payload.status !== "complete") reject(new Error(String(payload.error || payload.failure_reason || `Hermes turn ${payload.status}.`)));
         else {
           if (typeof payload.text === "string" && payload.text.trim()) delivery = delivery.then(() => emit(payload.text, true));
@@ -191,9 +290,13 @@ export class HermesRuntime {
     timer.unref();
     try {
       receipt = await client.request("prompt.submit", { session_id: id, text, submission_id: inputId });
+      if (typeof receipt?.execution_generation === "number") this.generations.set(id, receipt.execution_generation);
       for (const event of early.splice(0)) consume(event);
       await completion;
-    } finally { clearTimeout(timer); client.off("event", consume); client.off("exit", exited); await delivery; }
+    } finally {
+      if (typeof receipt?.execution_generation === "number" && this.generations.get(id) === receipt.execution_generation) this.generations.delete(id);
+      clearTimeout(timer); client.off("event", consume); client.off("exit", exited); await delivery;
+    }
   }
 
   async dispose(): Promise<void> { const client = await this.connection?.catch(() => undefined); client?.kill("TeleCode shutdown"); this.connection = undefined; this.attached.clear(); }

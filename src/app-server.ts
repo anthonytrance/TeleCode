@@ -9,6 +9,8 @@ import type { Readable, Writable } from "node:stream";
 
 import { buildCodexMcpOverrideArgs } from "./codex-mcp-toggle.js";
 import type { TeleCodeConfig } from "./config.js";
+import type { CodexModelRecord } from "./codex-state.js";
+import { isCodexReasoningEffort } from "./reasoning-effort.js";
 
 const REQUEST_TIMEOUT_MS = 15000;
 const TURN_TIMEOUT_MS = 120000;
@@ -520,6 +522,37 @@ export function safeAppServerServerRequestResponse(method: string): JsonValue | 
     default:
       return undefined;
   }
+}
+
+/** Read the account's complete advertised catalogue without starting a thread. */
+export async function readCodexAppServerModels(
+  config: TeleCodeConfig,
+  options: AppServerClientOptions = {},
+): Promise<CodexModelRecord[]> {
+  const client = new CodexAppServerClient({
+    codexPath: config.codexAppServerPath, env: buildAppServerEnv(config.codexApiKey), cwd: config.workspace, ...options,
+  });
+  try {
+    await client.start();
+    await client.initialize();
+    client.notifyInitialized();
+    const models = new Map<string, CodexModelRecord>();
+    const cursors = new Set<string>();
+    let cursor: string | null = null;
+    do {
+      const page: { data?: Array<{ model?: string; displayName?: string; hidden?: boolean; supportedReasoningEfforts?: Array<{ reasoningEffort?: string }> }>; nextCursor?: string | null } =
+        await client.request("model/list", { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) });
+      for (const model of page.data ?? []) {
+        if (!model.model || model.hidden) continue;
+        models.set(model.model, { slug: model.model, displayName: model.displayName || model.model,
+          supportedReasoningEfforts: (model.supportedReasoningEfforts ?? []).map(level => level.reasoningEffort).filter(isCodexReasoningEffort) });
+      }
+      cursor = page.nextCursor ?? null;
+      if (cursor && cursors.has(cursor)) throw new Error("Codex repeated a model catalogue page. Try /model again.");
+      if (cursor) cursors.add(cursor);
+    } while (cursor);
+    return [...models.values()];
+  } finally { await client.close(); }
 }
 
 export async function probeCodexAppServer(

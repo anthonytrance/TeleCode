@@ -151,7 +151,7 @@ Everything is text-first and screen-reader friendly: progress, tool activity, pl
 
 | Command | Description |
 |---|---|
-| `/model [slug]` | View and change the model (applies to the active provider) |
+| `/model [number or name]` | Scan the active provider's catalogue and select by its displayed number or model name |
 | `/effort [level]` | Model-supported reasoning effort, including `max` and `ultra` when advertised by the local Codex model catalog |
 | `/backend` | Show or switch the backend: Codex `sdk`/`appserver`, Claude `pty`/`sdk` |
 | `/verbosity <mode>` | Progress delivery for this context: `messages`, `edit`, or `none` |
@@ -190,13 +190,17 @@ Per-turn token usage is hidden by default. Set `SHOW_TURN_TOKEN_USAGE=true` for 
 
 ## Progress delivery
 
-`PROGRESS_DELIVERY` sets the default, and `/verbosity <mode>` overrides it per Telegram context.
+`PROGRESS_DELIVERY` sets the default, and `/verbosity <mode>` overrides it per chat and Telegram topic. The saved preference applies across Codex, Claude, Antigravity and Hermes. WhatsApp conversations have independent preferences which survive restarts and provider changes.
 
 | Mode | What you see |
 |---|---|
 | `messages` *(default)* | Separate progress messages during the turn, with the final answer sent cleanly |
 | `edit` | One rolling edited progress message for assistant narration, then a separate final answer |
 | `none` | No progress messages, only the final answer unless there is an error |
+
+Questions, permission requests and important errors bypass ordinary progress suppression. Codex asynchronous questions are delivered immediately and a reply steers the running turn. Native blocking questions wait for an actual button choice, typed answer or voice answer, and cancellation never invents a response. Reply directly to a background question to address its original session.
+
+WhatsApp edit mode updates the original message through its native edit endpoint. A long-running turn starts a new rolling message before WhatsApp's edit deadline.
 
 When a provider finishes in the background (you switched providers or sessions mid-turn), TeleCode sends the full final answer with a provider completion heading. Intermediate background commentary is retained in a bounded in-memory backlog (100 events per session); switch to that session and use `/replay [n|all]` to release it in message-sized blocks. `/history` remains the transcript-backed option for older Codex output.
 

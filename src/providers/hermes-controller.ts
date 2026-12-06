@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Context } from "grammy";
 import type { TeleCodeConfig } from "../config.js";
@@ -9,6 +9,7 @@ import type { AgentSessionManager, AgentSessionRecord } from "../agent-session-m
 import { ensureOutDir } from "../artifacts.js";
 import { outboxPath, outputFilesInstruction } from "../attachments.js";
 import { HermesRuntime, hermesProfiles, type HermesSessionRow } from "./hermes-runtime.js";
+import { ProgressDeliveryStream } from "../progress-delivery.js";
 
 interface HermesHooks {
   config: TeleCodeConfig;
@@ -17,6 +18,8 @@ interface HermesHooks {
   runtime: HermesRuntime;
   persist(): void;
   reply(ctx: Context, text: string): Promise<unknown>;
+  edit?(ctx: Context, id: number, text: string): Promise<unknown>;
+  progressReply?(ctx: Context, text: string): Promise<unknown>;
   prompt(ctx: Context, text: string): string;
   artifacts(ctx: Context, folder: string): Promise<void>;
   reaction?(ctx: Context, state: "working" | "done" | "failed"): Promise<void>;
@@ -38,6 +41,60 @@ export function hermesProfile(agent: string): string | undefined {
   return name;
 }
 export const hermesAgentName = (profile?: string) => profile ? `hermes:${profile}` : "hermes";
+
+const within = (parent: string, child: string): boolean => {
+  const relative = path.relative(parent, child);
+  return !relative.startsWith("..") && !path.isAbsolute(relative);
+};
+
+const ATTACHMENTS = /\n\nOriginal (?:owner|guest) attachments on this computer:\n/g;
+/** An external agent cannot read this account's files. Copy the attachments TeleCode
+ * staged for this turn into the agent's inbox and name the copies in the prompt.
+ * Only the attachment list TeleCode itself appended after its channel context is
+ * honoured: the list must be the very end of the prompt, so text typed by the
+ * sender can never make TeleCode copy a file of its choosing. */
+export function importAttachments(prompt: string, inbox: string, turn: string = randomUUID()): string {
+  const context = prompt.lastIndexOf("\n\nTeleCode channel context:\n");
+  const header = [...prompt.matchAll(ATTACHMENTS)].pop();
+  if (context < 0 || !header || header.index < context) return prompt;
+  const files: string[] = [];
+  for (const line of prompt.slice(header.index + header[0].length).split("\n")) {
+    let file: unknown;
+    try { file = JSON.parse(line); } catch { return prompt; }
+    if (typeof file !== "string" || !path.isAbsolute(file) || !statSync(file, { throwIfNoEntry: false })?.isFile()) return prompt;
+    files.push(file);
+  }
+  const folder = path.join(inbox, turn);
+  mkdirSync(folder, { recursive: true });
+  const copies = files.map((file, index) => {
+    const copy = path.join(folder, (files.length > 1 ? `${index + 1}-` : "") + path.basename(file));
+    copyFileSync(file, copy);
+    return JSON.stringify(copy);
+  });
+  return prompt.slice(0, header.index) + "\n\nAttachments from the sender, copied to this computer for you:\n" + copies.join("\n");
+}
+
+/** Strip Windows drive or UNC paths from external-agent replies so local host layout never leaks. */
+export function scrubLocalPaths(text: string): string {
+  return text.replace(/(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9_.-]+\\)[^\s"'`<>|),;]+/g, (match) => {
+    const cleaned = match.replace(/[.:!?]+$/, "");
+    const tail = match.slice(cleaned.length);
+    const leaf = cleaned.split(/[\\/]/).filter(Boolean).pop() ?? "";
+    return (/\.[A-Za-z0-9]{1,8}$/.test(leaf) ? leaf : "the working folder") + tail;
+  });
+}
+
+/** Files an external agent left for the user are sent by this account, so the folder
+ * must be exactly the one TeleCode made: a link planted in its place, or a linked
+ * file, would make TeleCode send this account's own files. */
+export function assertPlainOutbox(folder: string, root: string): void {
+  const real = realpathSync.native(folder);
+  if (path.relative(real, folder) !== "" || !within(realpathSync.native(root), real)) throw new Error("The agent's output folder was replaced by a link. Nothing was sent.");
+  for (const entry of readdirSync(folder)) {
+    const info = lstatSync(path.join(folder, entry));
+    if (!info.isFile() || info.nlink > 1) throw new Error("The agent's output folder contains a link or a folder. Nothing was sent.");
+  }
+}
 
 /** Hermes uses the same lane/session/job registry as Codex and Claude. Native
  * commands go to command.dispatch, never to a model pretending to execute them. */
@@ -112,6 +169,19 @@ export class HermesController {
     return target;
   }
   async fresh(lane: string, workspace: string, profile?: string): Promise<AgentSessionRecord> {
+    const external = this.runtime(profile).external();
+    if (external && !within(external.workspace, path.resolve(workspace))) {
+      // The agent works in its own area: the owner in its root, each guest in a folder of their own.
+      const guest = path.resolve(workspace) !== path.resolve(this.hooks.config.workspace);
+      workspace = guest ? path.join(external.workspace, "people", path.basename(workspace).replace(/[^a-zA-Z0-9_-]/g, "_") || "guest") : external.workspace;
+      // The agent can write in its own area, so a folder there may have been swapped for a link.
+      // Make each level separately and stop when one of them leads outside.
+      const root = realpathSync.native(external.workspace);
+      for (const folder of guest ? [path.dirname(workspace), workspace] : [workspace]) {
+        mkdirSync(folder, { recursive: true });
+        if (!within(root, realpathSync.native(folder))) throw new Error("The agent's work folder was replaced by a link. Nothing was started.");
+      }
+    }
     const native = await this.runtime(profile).create(workspace);
     const record = this.hooks.sessions.createSession(lane, "hermes", { workspace, displayName: profile ? `Hermes ${profile}` : "Hermes", providerSessionId: native.id,
       metadata: { model: native.info.model, nativeProtocol: "hermes-gateway-v1", ...(profile ? { profile } : {}) } });
@@ -124,6 +194,7 @@ export class HermesController {
     const command = /^\/([\w-]+)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(text.trim());
     const name = command?.[1].toLowerCase(), argument = command?.[2]?.trim() ?? "";
     const active = this.hooks.registry.getActiveProvider(lane) === "hermes";
+    if (name === "new" && /^(?:codex|code|openai|claude|claude-code|claudecode|antigravity|agy)(?:\s|$)/i.test(argument)) return false;
     const choose = name === "hermes" || name === "provider" && /^hermes(?::\S+)?$/i.test(argument);
     const explicitNew = name === "new" && /^hermes(?::\S+)?(?:\s|$)/i.test(argument);
     if (choose) {
@@ -139,7 +210,7 @@ export class HermesController {
       if (name === "hermes" && argument && !named) await this.run(ctx, target, argument);
       return true;
     }
-    if (explicitNew || active && name === "new" && !/^(?:codex|claude)(?:\s|$)/i.test(argument)) {
+    if (explicitNew || active && name === "new") {
       const agent = explicitNew ? /^hermes(?::\S+)?/i.exec(argument)![0] : undefined;
       // A bare /new keeps the agent the lane is using; /new hermes:NAME picks one.
       const profile = agent ? hermesProfile(agent) : HermesController.profileOf(this.record(lane));
@@ -147,12 +218,15 @@ export class HermesController {
       folder = !folder || folder === "default" ? this.hooks.config.workspace : path.resolve(folder);
       if (!existsSync(folder) || !statSync(folder).isDirectory()) throw new Error("Workspace not found. Use /new, /new default, or /new hermes EXISTING_FOLDER.");
       const target = await this.fresh(lane, folder, profile);
-      await this.hooks.reply(ctx, `New ${target.displayName ?? "Hermes"} session selected. Workspace: ${folder}. Session: ${target.id}.`);
+      const external = this.runtime(profile).external();
+      await this.hooks.reply(ctx, external
+        ? `New ${target.displayName ?? "Hermes"} session selected. Session: ${target.id}.`
+        : `New ${target.displayName ?? "Hermes"} session selected. Workspace: ${target.workspace}. Session: ${target.id}.`);
       return true;
     }
     if (!active) return false;
     // These are TeleCode's shared navigation, policy and provider controls.
-    if (name && ["provider", "codex", "claude", "new", "help", "health", "sessions", "switch", "use", "prev", "previous", "next", "sessionorder", "find", "search", "jobs", "alljobs", "replay", "saxo_approve", "reactions", "typing"].includes(name)) return false;
+    if (name && ["provider", "codex", "claude", "new", "help", "health", "sessions", "switch", "use", "prev", "previous", "next", "sessionorder", "find", "search", "jobs", "alljobs", "replay", "saxo_approve", "reactions", "typing", "verbosity", "velocity", "progress"].includes(name)) return false;
     const target = await this.select(lane);
     if (name === "abort" || name === "stop") {
       if (argument) return false;
@@ -160,9 +234,14 @@ export class HermesController {
       await this.hooks.reply(ctx, "Stop requested for the selected Hermes session.");
       return true;
     }
+    if (name === "steer") {
+      if (!argument) throw new Error("Usage: /steer your guidance");
+      await this.run(ctx, target, argument);
+      return true;
+    }
     if (name) {
       const nativeName = name === "session" || name === "start" ? "status" : name;
-      const result = await this.runtimeOf(target).command(target.providerSessionId!, `/${nativeName}${argument ? " " + argument : ""}`);
+      const result = await this.runtimeOf(target).command(target.providerSessionId!, `/${nativeName}${argument ? " " + argument : ""}`, lane);
       if (result.notice) await this.hooks.reply(ctx, result.notice);
       if (result.type === "send" && result.message) await this.run(ctx, target, result.message);
       else await this.hooks.reply(ctx, result.output?.trim() || "Hermes command completed.");
@@ -174,8 +253,19 @@ export class HermesController {
 
   private async run(ctx: Context, target: AgentSessionRecord, text: string): Promise<void> {
     if (this.active.has(target.id)) {
-      await this.hooks.reply(ctx, "This Hermes session is still working. Use /stop, or /new to work in another session.");
-      return;
+      const runtime = this.runtimeOf(target);
+      const external = runtime.external();
+      const prompt = this.hooks.prompt(ctx, text);
+      const input = external ? importAttachments(prompt, external.inbox) : prompt;
+      const outcome = runtime.steer ? await runtime.steer(target.providerSessionId!, input).catch(() => "rejected" as const) : "rejected";
+      if (outcome === "redirected" || outcome === "queued") {
+        await this.hooks.reply(ctx, "Got it, steering the current turn.");
+        return;
+      }
+      if (this.active.has(target.id)) {
+        await this.hooks.reply(ctx, "This Hermes session is still working. Use /stop, or /new to work in another session.");
+        return;
+      }
     }
     // The same Hermes conversation may be open in another chat (Telegram and
     // WhatsApp). It runs in one chat at a time; Hermes itself holds the history.
@@ -188,20 +278,33 @@ export class HermesController {
     }
     const job = this.hooks.sessions.startJob(target.id); this.hooks.persist();
     const foreground = () => this.hooks.registry.getActiveProvider(target.laneKey) === "hermes" && this.record(target.laneKey)?.id === target.id;
+    const progress = new ProgressDeliveryStream({
+      mode: () => this.hooks.registry.getProgressDelivery(target.laneKey),
+      send: text => (this.hooks.progressReply ?? this.hooks.reply)(ctx, text),
+      edit: this.hooks.edit ? (id, text) => this.hooks.edit!(ctx, id, text) : undefined,
+    });
     const pulse = () => { if (foreground()) void this.hooks.typing?.(ctx).catch(() => {}); };
     const typing = setInterval(pulse, 4_500);
     typing.unref?.();
     pulse();
     const task = (async () => {
-      const folder = outboxPath(target.workspace || this.hooks.config.workspace, randomUUID());
+      const external = this.runtimeOf(target).external();
+      const folder = external ? path.join(external.outbox, randomUUID(), "out") : outboxPath(target.workspace || this.hooks.config.workspace, randomUUID());
       try {
         await this.hooks.reaction?.(ctx, "working");
         await ensureOutDir(folder);
-        const input = this.hooks.prompt(ctx, text) + "\n\n" + outputFilesInstruction(folder);
-        await this.runtimeOf(target).prompt(target.providerSessionId!, input, async (message, final) => {
-          if (foreground()) await this.hooks.reply(ctx, message);
+        const prompt = this.hooks.prompt(ctx, text);
+        const input = (external ? importAttachments(prompt, external.inbox) : prompt) + "\n\n" + outputFilesInstruction(folder);
+        await this.runtimeOf(target).prompt(target.providerSessionId!, input, async (raw, final, kind) => {
+          const message = external ? scrubLocalPaths(raw) : raw;
+          if (kind === "question") await this.hooks.reply(ctx, `Hermes question, ${target.displayName ?? target.id}:\n\n${message}`);
+          else if (foreground()) {
+            if (final) await this.hooks.reply(ctx, message);
+            else await progress.deliver(message);
+          }
           else if (final) await this.hooks.reply(ctx, `Hermes finished in background: ${target.displayName ?? target.id}\n\n${message}`);
         }, job.id);
+        if (external) assertPlainOutbox(folder, external.outbox);
         await this.hooks.artifacts(ctx, folder);
         this.hooks.sessions.completeJob(job.id);
         await this.hooks.reaction?.(ctx, "done");

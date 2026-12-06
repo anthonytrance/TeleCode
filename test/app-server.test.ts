@@ -11,6 +11,7 @@ import {
   DEFAULT_APP_SERVER_NOTIFICATION_OPTOUTS,
   probeCodexAppServer,
   readCodexAppServerRateLimits,
+  readCodexAppServerModels,
   resolveCodexBinaryPath,
   runCodexAppServerSteeredTurn,
   runCodexAppServerTurn,
@@ -96,6 +97,29 @@ class FakeAppServerProcess extends EventEmitter implements AppServerProcess {
     }
   }
 }
+
+it("reads every page of the live Codex catalogue and closes without starting a thread", async () => {
+  const methods: string[] = [];
+  const process = new FakeAppServerProcess(message => {
+    methods.push(message.method);
+    if (message.method === "initialize") process.send({ id: message.id, result: {} });
+    if (message.method === "model/list") {
+      expect(message.params.includeHidden).toBe(false);
+      process.send({ id: message.id, result: message.params.cursor
+        ? { data: [{ model: "gpt-6.1-terra", displayName: "Terra" }, { model: "secret", hidden: true }], nextCursor: null }
+        : { data: [{ model: "gpt-6.2-sol", displayName: "Sol", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }], nextCursor: "second" } });
+    }
+  });
+  const models = await readCodexAppServerModels({ workspace: os.tmpdir() } as TeleCodeConfig, {
+    codexPath: "fake", spawnProcess: () => process,
+  });
+  expect(models).toEqual([
+    { slug: "gpt-6.2-sol", displayName: "Sol", supportedReasoningEfforts: ["high"] },
+    { slug: "gpt-6.1-terra", displayName: "Terra", supportedReasoningEfforts: [] },
+  ]);
+  expect(methods).toEqual(["initialize", "initialized", "model/list", "model/list"]);
+  expect(process.stdin.writableEnded).toBe(true);
+});
 
 describe("CodexAppServerClient", () => {
   // The spawn args gain `-c mcp_servers.<name>.enabled=false` overrides from the

@@ -39,6 +39,9 @@ export interface CodexParentThreadRecord extends CodexThreadRecord {
 }
 
 export const FALLBACK_MODELS: CodexModelRecord[] = [
+  { slug: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" },
+  { slug: "gpt-6.2-astra", displayName: "GPT-6.2-Astra" },
+  { slug: "gpt-6.1-terra", displayName: "GPT-6.1 Terra" },
   { slug: "gpt-6.1-sol", displayName: "GPT-6.1-Sol" },
   { slug: "gpt-6-astra", displayName: "GPT-6-Astra" },
   { slug: "gpt-6-sol", displayName: "GPT-6-Sol" },
@@ -528,7 +531,7 @@ export function listModels(): CodexModelRecord[] {
 
     const models = (payload.models ?? [])
       .filter((model) => model && typeof model === "object")
-      .filter((model) => model.visibility !== "hidden")
+      .filter((model) => model.visibility !== "hidden" && model.visibility !== "hide")
       .map((model) => ({
         slug: typeof model.slug === "string" ? model.slug : "",
         displayName: typeof model.display_name === "string" ? model.display_name : "",

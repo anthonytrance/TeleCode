@@ -6,12 +6,15 @@ import { vi } from "vitest";
 
 import { createDefaultLaunchProfile } from "../src/codex-launch.js";
 import { AgentSessionManager } from "../src/agent-session-manager.js";
-import type { CodexThreadRecord } from "../src/codex-state.js";
+import type { CodexModelRecord, CodexThreadRecord } from "../src/codex-state.js";
 import type { CodexSessionCallbacks, CodexSessionInfo, CodexThreadGoal, CodexThreadGoalSetParams } from "../src/codex-session.js";
 import type { TeleCodeConfig } from "../src/config.js";
 import type { CodexReasoningEffort } from "../src/reasoning-effort.js";
 import { SessionRegistry } from "../src/session-registry.js";
+import { channelAddress, type ChannelPort } from "../src/channel-router.js";
 import type { SessionSearchHit } from "../src/session-search.js";
+import type { AntigravityProviderAdapter } from "../src/providers/antigravity-adapter.js";
+import { emptyProviderCapabilities } from "../src/providers/types.js";
 
 vi.mock("../src/codex-auth.js", () => ({
   checkAuthStatus: vi.fn(async () => ({ authenticated: true, method: "test", detail: "authenticated" })),
@@ -58,6 +61,9 @@ const resumeFailures = new Map<string, string>();
 
 /** Prompts containing "hold" wait until released by name; others finish at once. */
 class FakeRuntime {
+  modelCatalog: CodexModelRecord[] = [{ slug: "gpt-5.5", displayName: "GPT-5.5", supportedReasoningEfforts: ["medium", "high", "max"] }];
+  readonly refreshModels = vi.fn(async () => this.modelCatalog);
+  readonly setModel = vi.fn((slug: string) => slug);
   processing = false;
   kind: "prompt" | "goal" | null = null;
   aborted = false;
@@ -69,6 +75,7 @@ class FakeRuntime {
   });
   private goalHold = "";
   readonly dispose = vi.fn();
+  readonly waitForRelease = vi.fn(async () => undefined);
   readonly prompts: string[] = [];
   readonly promptEfforts: Array<CodexReasoningEffort | undefined> = [];
   callbacks?: CodexSessionCallbacks;
@@ -192,7 +199,7 @@ class FakeRuntime {
   }
 
   listModels() {
-    return [{ slug: "gpt-5.5", supportedReasoningEfforts: ["medium", "high", "max"] as CodexReasoningEffort[] }];
+    return this.modelCatalog;
   }
 
   setReasoningEffort(effort: CodexReasoningEffort): void {
@@ -253,6 +260,160 @@ describe("background Codex turns", () => {
 
   afterEach(() => {
     rmSync(workspaceDir, { recursive: true, force: true });
+  });
+
+  it("selects Codex models by the displayed catalogue number on WhatsApp and Telegram", async () => {
+    const { bot, sent, registry } = createHarness();
+    const output: string[] = [], port = ownerPort(output);
+    try {
+      await bot.channels.dispatch(bot, port, "/model");
+      const runtime = registry.get(String(channelAddress(port.kind, port.account, port.chat))) as unknown as FakeRuntime;
+      runtime.modelCatalog = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"].map(slug => ({ slug, displayName: slug }));
+      await bot.channels.dispatch(bot, port, "/model");
+      expect(output.join("\n")).toContain("3. gpt-6.1-terra");
+      expect(runtime.refreshModels).toHaveBeenCalledTimes(2);
+      runtime.modelCatalog = [...runtime.modelCatalog].reverse();
+      await bot.channels.dispatch(bot, port, "/model 3");
+      expect(runtime.setModel).toHaveBeenLastCalledWith("gpt-6.1-terra");
+      await bot.channels.dispatch(bot, port, "/model 99");
+      expect(output.at(-1)).toContain("1 to 3");
+      expect(runtime.setModel).toHaveBeenCalledTimes(1);
+      await bot.handleUpdate(textUpdate(1, "/model 3"));
+      expect(sent.at(-1)).toContain("Run /model");
+      await bot.handleUpdate(textUpdate(2, "/model"));
+      await bot.handleUpdate(textUpdate(3, "/model 1"));
+      const telegram = registry.get("123") as unknown as FakeRuntime;
+      expect(telegram.setModel).toHaveBeenLastCalledWith("gpt-5.5");
+    } finally { await bot.disposeProviders(); registry.disposeAll(); }
+  });
+
+  it("delivers questions during a running turn even with progress hidden and steers the reply immediately", async () => {
+    const { bot, sent, registry } = createHarness({ progressDelivery: "none" });
+    try {
+      await bot.handleUpdate(textUpdate(1, "hold question")); await waitFor(() => holds.has("hold question"));
+      const runtime = runtimes[0], steer = vi.fn(async () => {});
+      (runtime as any).steer = steer;
+      runtime.callbacks!.onTextDelta("QUESTION_NOW", { phase: "final_answer", delivery: "async", questions: [{ title: "Which provider?", options: ["Codex", "Claude"] }] });
+      await waitFor(() => sent.some(text => text.includes("QUESTION_NOW") && text.includes("Which provider?")));
+      expect(runtime.processing).toBe(true);
+      await bot.handleUpdate(textUpdate(2, "Claude please"));
+      expect(steer).toHaveBeenCalledWith(expect.stringContaining("Claude please"));
+      expect(sent.some(text => text.includes("queued this message"))).toBe(false);
+      holds.get("hold question")!();
+      await waitFor(() => sent.includes("FINAL hold question"));
+      expect(sent.filter(text => text.includes("QUESTION_NOW"))).toHaveLength(1);
+    } finally { await bot.disposeProviders(); registry.disposeAll(); }
+  });
+
+  it("delivers a background question and routes an explicit reply to its original turn", async () => {
+    const { bot, sent, registry } = createHarness({ progressDelivery: "none" });
+    try {
+      await bot.handleUpdate(textUpdate(1, "hold background")); await waitFor(() => holds.has("hold background"));
+      const background = runtimes[0], steer = vi.fn(async () => {});
+      (background as any).steer = steer;
+      await bot.handleUpdate(textUpdate(2, "/new"));
+      await bot.handleUpdate(textUpdate(3, "hold foreground")); await waitFor(() => holds.has("hold foreground"));
+      background.callbacks!.onTextDelta("BACKGROUND_QUESTION", { delivery: "async", questions: [{ title: "Which option?" }] });
+      await waitFor(() => sent.some(text => text.includes("BACKGROUND_QUESTION")));
+      const questionIndex = sent.findIndex(text => text.includes("BACKGROUND_QUESTION"));
+      expect(sent[questionIndex]).toContain("Codex question,");
+      const reply = textUpdate(4, "Use the first option");
+      Object.assign(reply.message, { reply_to_message: textMessage(questionIndex + 1, sent[questionIndex]) });
+      await bot.handleUpdate(reply);
+      expect(steer).toHaveBeenCalledWith(expect.stringContaining("Use the first option"));
+      expect(runtimes[1].prompts).toEqual(["hold foreground"]);
+      holds.get("hold background")!(); holds.get("hold foreground")!();
+      await waitFor(() => !background.processing && !runtimes[1].processing);
+    } finally { await bot.disposeProviders(); registry.disposeAll(); }
+  });
+
+  it("leaves Codex working when Antigravity is selected, even with a one-turn Codex limit", async () => {
+    const descriptor = { id: "agy-local", provider: "antigravity", providerSessionId: "agy-native", workspace: workspaceDir,
+      displayName: "Antigravity", status: "idle", createdAt: Date.now(), updatedAt: Date.now(), capabilities: emptyProviderCapabilities };
+    const antigravityAdapter = { capabilities: emptyProviderCapabilities, createSession: async () => descriptor,
+      resumeSession: async () => descriptor, getSessionInfo: async () => descriptor, dispose: async () => {}, history: () => [], listNativeSessions: async () => [] } as unknown as AntigravityProviderAdapter;
+    const { bot, sent, registry } = createHarness({ enableAntigravityProvider: true, codexMaxParallelTurns: 1 }, { antigravityAdapter });
+    try {
+      await bot.handleUpdate(textUpdate(1, "hold provider")); await waitFor(() => holds.has("hold provider"));
+      await bot.handleUpdate(textUpdate(2, "/antigravity"));
+      expect(registry.getActiveProvider("123")).toBe("antigravity");
+      expect(runtimes[0].processing).toBe(true);
+      await bot.handleUpdate(textUpdate(3, "/codex"));
+      expect(registry.get("123")).toBe(runtimes[0]);
+      expect(runtimes).toHaveLength(1);
+      await bot.handleUpdate(textUpdate(4, "/agy"));
+      expect(registry.getActiveProvider("123")).toBe("antigravity");
+      holds.get("hold provider")!();
+      await waitFor(() => sent.some(text => text.includes("Background Codex") && text.includes("FINAL hold provider")));
+    } finally { await bot.disposeProviders(); registry.disposeAll(); }
+  });
+
+  it("waits for WhatsApp's idle writer before opening a search result, and can hand it back", async () => {
+    const { bot, sent, registry } = createHarness();
+    const output: string[] = [];
+    const port = ownerPort(output);
+    const lane = String(channelAddress(port.kind, port.account, port.chat));
+    try {
+      await bot.handleUpdate(textUpdate(1, "quick telegram"));
+      await waitFor(() => sent.includes("FINAL quick telegram"));
+      await bot.channels.dispatch(bot, port, "quick doctor");
+      await waitFor(() => output.includes("FINAL quick doctor"));
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const source = registry.get(lane) as unknown as FakeRuntime;
+      const threadId = source.threadId!;
+      const rawPrompt = "Trusted TeleCode transport context: this authorized owner is speaking privately over WhatsApp.\n\nOwner message:\nBook a GP appointment";
+      codexThreads.set(threadId, { ...threadRecord(threadId, rawPrompt.slice(0, 120)), firstUserMessage: rawPrompt });
+      searchState.hits.push(searchHit(threadId, "Book a GP appointment"));
+      await bot.handleUpdate(textUpdate(2, "/find doctor"));
+      resumeFailures.set(threadId, "already has an active writer");
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      source.waitForRelease.mockImplementation(async () => {
+        await gate;
+        resumeFailures.delete(threadId);
+      });
+      const switching = bot.handleUpdate(textUpdate(3, "/use 1"));
+      await waitFor(() => source.waitForRelease.mock.calls.length === 1);
+      expect(source.dispose).toHaveBeenCalledOnce();
+      expect(registry.get("123")?.getInfo().threadId).toBe("thread-1");
+      await bot.handleUpdate(textUpdate(4, "/status"));
+      await bot.channels.dispatch(bot, port, "quick during");
+      expect(output.at(-1)).toContain("still working in your Telegram chat");
+      expect(registry.get(lane)).toBeUndefined();
+      release();
+      await switching;
+      expect(registry.get("123")?.getInfo().threadId).toBe(threadId);
+      expect(registry.get(lane)).toBeUndefined();
+      expect(sent.at(-1)).toContain("Book a GP appointment");
+      expect(sent.at(-1)).not.toContain("Trusted TeleCode");
+      const telegramRuntime = registry.get("123") as unknown as FakeRuntime;
+      await bot.channels.dispatch(bot, port, "quick return");
+      await waitFor(() => output.includes("FINAL quick return"));
+      expect(telegramRuntime.dispose).toHaveBeenCalledOnce();
+      expect(registry.get(lane)?.getInfo().threadId).toBe(threadId);
+    } finally { await bot.disposeProviders(); registry.disposeAll(); }
+  });
+
+  it("refuses a session actually working in WhatsApp without disposing it", async () => {
+    const { bot, sent, registry } = createHarness();
+    const output: string[] = [];
+    const port = ownerPort(output);
+    try {
+      await bot.handleUpdate(textUpdate(1, "quick telegram"));
+      await waitFor(() => sent.includes("FINAL quick telegram"));
+      await bot.channels.dispatch(bot, port, "hold doctor");
+      await waitFor(() => holds.has("hold doctor"));
+      const lane = String(channelAddress(port.kind, port.account, port.chat));
+      const source = registry.get(lane) as unknown as FakeRuntime;
+      codexThreads.set(source.threadId!, threadRecord(source.threadId!, "Book a GP appointment"));
+      await bot.handleUpdate(textUpdate(2, `/use ${source.threadId}`));
+      expect(sent.at(-1)).toContain("still working in your WhatsApp chat");
+      expect(registry.get("123")?.getInfo().threadId).toBe("thread-1");
+      expect(source.dispose).not.toHaveBeenCalled();
+      expect(source.processing).toBe(true);
+      holds.get("hold doctor")!();
+      await waitFor(() => output.includes("FINAL hold doctor"));
+    } finally { await bot.disposeProviders(); registry.disposeAll(); }
   });
 
   it("toggles the last two sessions with /prev and /use previous without listing first", async () => {
@@ -776,6 +937,15 @@ function threadRecord(id: string, title: string, createdAt = 1000, updatedAt = 2
   };
 }
 
+function ownerPort(output: string[]): ChannelPort {
+  return {
+    kind: "whatsapp", account: "15550000001", chat: "15550000002@s.whatsapp.net", label: "WhatsApp", documentLimit: 1000,
+    authorize: () => true, instructions: "Trusted TeleCode transport context: owner rules",
+    sendText: async (text) => { output.push(text); return `WA-${output.length}`; },
+    sendDocument: async () => "WA-DOCUMENT",
+  };
+}
+
 function searchHit(sessionId: string, title: string): SessionSearchHit {
   return {
     provider: "codex", sessionId, title, workspace: workspaceDir,
@@ -823,14 +993,17 @@ async function startHeldTurnInSecondSession(bot: ReturnType<typeof createBot>, s
   await waitFor(() => holds.has("hold A"));
 }
 
-function createHarness(overrides: Partial<TeleCodeConfig> = {}) {
+function createHarness(overrides: Partial<TeleCodeConfig> = {}, options: Parameters<typeof createBot>[2] = {}) {
   const config = { ...createConfig(workspaceDir), ...overrides };
   const registry = new SessionRegistry(config);
-  const bot = createBot(config, registry);
+  const bot = createBot(config, registry, options);
   const sent: string[] = [];
   debugSent = sent;
   let messageId = 1;
   bot.api.config.use(async (_prev, method, payload: { text?: string }) => {
+    if (Number((payload as { chat_id?: number | string }).chat_id) <= -8_000_000_000_000_000) {
+      return _prev(method, payload as never);
+    }
     if (method === "sendMessage") {
       sent.push(payload.text ?? "");
       return { ok: true, result: textMessage(messageId++, payload.text ?? "") };

@@ -12,6 +12,7 @@ import * as pty from "node-pty";
 
 import { bridgeLog, initBridgeLog } from "./bridge-log.js";
 import { getPeerReviewSessionIds } from "./peer-review-sessions.js";
+import { ModelPicker } from "./model-picker.js";
 import { listConfiguredCodexMcpServers } from "./codex-mcp-toggle.js";
 import {
   describeVendorModel,
@@ -100,6 +101,8 @@ import {
 } from "./reasoning-effort.js";
 import type { ClaudeModelInfo } from "./providers/claude-sdk-engine.js";
 import { ClaudeProviderAdapter, PromptNotDeliveredError } from "./providers/claude-adapter.js";
+import { AntigravityProviderAdapter } from "./providers/antigravity-adapter.js";
+import { AntigravityController } from "./providers/antigravity-controller.js";
 import { classifyClaudeSlashCommand } from "./providers/claude-commands.js";
 import { claudeProcessRegistryPath } from "./providers/claude-process-registry.js";
 import {
@@ -112,6 +115,7 @@ import { findTranscript } from "./providers/claude-transcript.js";
 import type { AgentProviderEvent, AgentProviderKind, AgentSessionDescriptor } from "./providers/types.js";
 import { createSessionSearchIndex, type SessionSearchHit } from "./session-search.js";
 import { SessionRegistry } from "./session-registry.js";
+import { UserQuestions, formatAsyncQuestion } from "./user-questions.js";
 import { findRunningClaudeTelegramPluginProcesses } from "./startup-safety.js";
 import { mergeLiveAppServerRateLimits, readLatestCodexUsage, renderUsagePlain } from "./usage.js";
 import { hasUsageReader, readVendorUsage, USAGE_READERS } from "./usage-vendors.js";
@@ -360,8 +364,11 @@ export interface TeleCodeBot extends Bot<Context> {
   startSessionSearchIndexing(): void;
 }
 
-export function createBot(config: TeleCodeConfig, registry: SessionRegistry, options: { hermesRuntime?: HermesRuntime; hermesRuntimeFor?: (profile: string) => HermesRuntime; hermesProfiles?: () => string[] } = {}): TeleCodeBot {
+export function createBot(config: TeleCodeConfig, registry: SessionRegistry, options: { hermesRuntime?: HermesRuntime; hermesRuntimeFor?: (profile: string) => HermesRuntime; hermesProfiles?: () => string[]; antigravityAdapter?: AntigravityProviderAdapter } = {}): TeleCodeBot {
   const bot = new Bot<Context>(config.telegramBotToken) as TeleCodeBot;
+  const userQuestions = new UserQuestions();
+  const asyncQuestionSessions = new Map<string, CodexSessionRuntime>();
+  const asyncQuestionMessages = new Map<string, { session: CodexSessionRuntime; expires: number }>();
   bot.channels = new ChannelRouter();
   bot.channels.install(bot);
   // Telegram answers a burst with retry_after values well above 10s; giving up
@@ -401,6 +408,9 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
   const pendingLaunchButtons = new Map<TelegramContextKey, KeyboardItem[]>();
   const pendingUnsafeLaunchConfirmations = new Map<TelegramContextKey, string>();
   const pendingModelButtons = new Map<TelegramContextKey, KeyboardItem[]>();
+  const modelPicker = new ModelPicker();
+  const modelPickerScope = (key: TelegramContextKey, provider: string) =>
+    `${provider}:${agentSessions.getLane(key)?.selectedSessionId ?? "default"}`;
   const pendingEffortButtons = new Map<TelegramContextKey, KeyboardItem[]>();
   const inspectedThreads = new Map<TelegramContextKey, { threadId: string; parentThreadId?: string }>();
   const lastPromptInput = new Map<TelegramContextKey, CodexPromptInput>();
@@ -804,6 +814,7 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
 
   const disposeProviderSessions = async (): Promise<void> => {
     bridgeLog("shutdown", "disposing provider sessions");
+    await antigravity.dispose();
     await hermes.dispose();
     if (!claudeAdapter) {
       return;
@@ -972,10 +983,17 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
   // takes it over while the other is idle reloads it from disk, so neither chat
   // keeps a stale in-memory copy; while the other chat is working it is refused.
   const lastTurnLaneBySession = new Map<string, TelegramContextKey>();
+  // Reserve a thread while its old writer exits and its replacement attaches.
+  const openingCodexSessions = new Set<{ lane: TelegramContextKey; threadId: string }>();
   const chatLabelOf = (lane: TelegramContextKey): string => bot.channels.labelOf(parseContextKey(lane).chatId);
   /** The chat (other than `lane`) whose turn is running in this conversation, if any. */
   const sessionBusyElsewhere = (lane: TelegramContextKey, provider: "claude" | "codex", id: string | null | undefined): string | undefined => {
     if (!id) return undefined;
+    if (provider === "codex") {
+      for (const opening of openingCodexSessions) {
+        if (opening.lane !== lane && opening.threadId === id) return chatLabelOf(opening.lane);
+      }
+    }
     if (provider === "claude") {
       for (const [other, descriptor] of claudeSessions) {
         if (other !== lane && descriptor.providerSessionId === id && (isProviderBusy(other, "claude") || claudeParkActiveSessions.has(descriptor.id))) return chatLabelOf(other);
@@ -1032,7 +1050,10 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
       if (runtime.getInfo().threadId !== id || isProviderBusy(other, "codex")) continue;
       if (other === lane && (previous === undefined || previous === lane)) continue;
       const detached = registry.detach(other);
-      if (detached) registry.disposeDetached(detached);
+      if (detached) {
+        registry.disposeDetached(detached);
+        await detached.waitForRelease?.();
+      }
       bridgeLog("handover", `codex thread=${id} released lane=${other} for lane=${lane}`);
     }
   };
@@ -1880,9 +1901,21 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
     }
 
     const threadId = registry.storedThreadId(contextKey);
-    if (!sessionBusyElsewhere(contextKey, "codex", threadId)) await claimProviderSession(contextKey, "codex", threadId);
-    const session = await registry.getOrCreate(contextKey, options);
-    return { contextKey, session };
+    const elsewhere = sessionBusyElsewhere(contextKey, "codex", threadId);
+    if (elsewhere) {
+      const message = sessionBusyElsewhereText(elsewhere);
+      await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+      return null;
+    }
+    const opening = threadId ? { lane: contextKey, threadId } : undefined;
+    if (opening) openingCodexSessions.add(opening);
+    try {
+      await claimProviderSession(contextKey, "codex", threadId);
+      const session = await registry.getOrCreate(contextKey, options);
+      return { contextKey, session };
+    } finally {
+      if (opening) openingCodexSessions.delete(opening);
+    }
   };
 
   const updateSessionMetadata = (contextKey: TelegramContextKey, session: CodexSessionRuntime): void => {
@@ -2196,6 +2229,7 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
       config.streamAssistantText && getProgressDelivery() === "messages" && !shouldHoldFinalResponse(userInput);
     const finalizeOnAgentEnd = options.finalizeOnAgentEnd ?? true;
     const addOutputInstructionsToPrompt = options.addOutputInstructions ?? true;
+    let questionDelivery = Promise.resolve();
 
     if (isBusy(contextKey)) {
       await sendBusyReply(ctx);
@@ -2796,6 +2830,7 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
     };
 
     const finalizeResponse = async (): Promise<void> => {
+      await questionDelivery;
       if (finalized) {
         return;
       }
@@ -2867,7 +2902,40 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
     };
 
     const callbacks: CodexSessionCallbacks = {
+      onUserInput: request => userQuestions.ask(contextKey, request, async (text, keyboard) => {
+        const label = isCodexForeground() ? "" : `Codex question, ${codexAgentSession?.displayName ?? session.getInfo().threadId}:\n\n`;
+        let receipt;
+        for (const chunk of splitMarkdownForTelegram(label + text)) {
+          receipt = await sendTextMessage(bot.api, chatId, chunk.text, { parseMode: chunk.parseMode,
+            fallbackText: chunk.fallbackText, replyMarkup: keyboard, messageThreadId });
+        }
+        return receipt;
+      }, isCodexForeground),
       onTextDelta: (delta: string, metadata) => {
+        if (metadata?.delivery === "async") {
+          const body = formatAsyncQuestion(delta, metadata.questions);
+          const text = (isCodexForeground() ? "" : `Codex question, ${codexAgentSession?.displayName ?? session.getInfo().threadId}:\n\n`) + body;
+          if (!body) return;
+          if (metadata.questions?.length && isCodexForeground()) asyncQuestionSessions.set(contextKey, session);
+          // Questions are actionable input, independent of progress verbosity,
+          // foreground selection, and final-answer buffering.
+          questionDelivery = questionDelivery.then(async () => {
+            for (const chunk of splitMarkdownForTelegram(text)) {
+              const receipt = await sendTextMessage(bot.api, chatId, chunk.text, {
+                parseMode: chunk.parseMode, fallbackText: chunk.fallbackText, messageThreadId,
+              });
+              if (metadata.questions?.length) {
+                for (const [key, question] of asyncQuestionMessages) if (question.expires < Date.now()) asyncQuestionMessages.delete(key);
+                if (asyncQuestionMessages.size >= 128) asyncQuestionMessages.delete(asyncQuestionMessages.keys().next().value!);
+                asyncQuestionMessages.set(`${contextKey}:${receipt.message_id}`, { session, expires: Date.now() + 15 * 60_000 });
+              }
+            }
+          }).catch(error => {
+            bridgeLog("deliver", `codex question failed lane=${contextKey}: ${String(error)}`);
+            finalAnswerText += `\n\nQuestion delivery failed earlier:\n${text}`;
+          });
+          return;
+        }
         const phase = metadata?.phase ?? null;
         if (phase === "final_answer" || phase === "final") {
           finalAnswerText += delta;
@@ -3174,6 +3242,7 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
         }
       }
     } finally {
+      if (asyncQuestionSessions.get(contextKey) === session) asyncQuestionSessions.delete(contextKey);
       stopTyping();
       clearFlushTimer();
       if (autoArtifactOutDir) {
@@ -3614,7 +3683,13 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
           await safeEditMessage(bot, source.chatId, progressMessageId, rendered.text, {
             parseMode: rendered.parseMode,
             fallbackText: rendered.fallbackText,
-          }).catch(() => {});
+          }).catch(async error => {
+            bridgeLog("deliver", `claude progress edit failed lane=${contextKey}: ${String(error)}`);
+            const replacement = await sendTextMessage(bot.api, source.chatId, rendered.text, {
+              parseMode: rendered.parseMode, fallbackText: rendered.fallbackText, messageThreadId,
+            });
+            progressMessageId = replacement.message_id;
+          });
         }
       } else {
         for (const chunk of splitMarkdownForTelegram(trimmed)) {
@@ -3665,7 +3740,7 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
       }, NARRATION_IDLE_FLUSH_MS);
     };
 
-    const deliverClaudeStatusMessage = async (message: string): Promise<void> => {
+    const deliverClaudeStatusMessage = async (message: string, priority = false): Promise<void> => {
       const trimmed = message.trim();
       if (!trimmed) {
         return;
@@ -3674,6 +3749,7 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
         bufferClaudeOutput("status", trimmed, false);
         return;
       }
+      if (!priority) { await deliverClaudeAssistantProgress(trimmed); return; }
       await replyToClaudeRunSource(source, escapeHTML(trimmed), {
         fallbackText: trimmed,
         messageThreadId,
@@ -3744,7 +3820,7 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
             break;
           case "tool_started":
             await flushPendingClaudeAssistantProgress();
-            if (registry.getProgressDelivery(contextKey) !== "none" && config.toolVerbosity === "all") {
+            if (registry.getProgressDelivery(contextKey) === "messages" && config.toolVerbosity === "all") {
               const line = event.text ? `Claude started ${event.toolName}: ${event.text}` : `Claude started ${event.toolName}`;
               if (turnForeground()) {
                 await replyToClaudeRunSource(source, escapeHTML(line), { fallbackText: line, messageThreadId });
@@ -3757,7 +3833,7 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
             if (event.priority) {
               // In the foreground, deliver fallback notices before held narration.
               // Background notices remain available with the rest of /replay.
-              await deliverClaudeStatusMessage(event.text);
+              await deliverClaudeStatusMessage(event.text, true);
               await flushPendingClaudeAssistantProgress();
             } else {
               await flushPendingClaudeAssistantProgress();
@@ -4721,6 +4797,7 @@ ${message}`,
   const refreshHermesSessionRows = async (contextKey: TelegramContextKey): Promise<void> => {
     if (guestGrants.has(contextKey)) return;
     hermesSessionRows = await hermes.listSessions(MAX_PROVIDER_SESSION_LIST_LIMIT).catch(() => hermesSessionRows);
+    await antigravity.refreshSessions(contextKey).catch(error => console.warn("Antigravity session discovery failed", String(error)));
   };
 
   const buildRecentProviderSessionPicks = (
@@ -4916,7 +4993,7 @@ ${message}`,
     if (picks.length === 0) {
       return guestGrants.has(contextKey)
         ? "No conversations yet. Just send a message, or use /new."
-        : "No recent provider sessions found. Use /new codex, /new claude or /new hermes.";
+        : "No recent provider sessions found. Use /new codex, /new claude, /new hermes or /new antigravity.";
     }
 
     pendingAgentSessionPicks.set(contextKey, picks);
@@ -5240,6 +5317,26 @@ ${message}`,
     }
 
     const listNumber = targetPick ? picks.indexOf(targetPick) + 1 : undefined;
+    if (targetPick.provider === "antigravity") {
+      try {
+        const target = await materializeProviderSessionPick(contextKey, targetPick, false);
+        await antigravity.select(contextKey, target);
+        clearProviderSessionPicks(contextKey);
+        await safeReply(ctx, escapeHTML(`Antigravity selected: ${target.displayName ?? target.id}.`));
+      } catch (error) {
+        await safeReply(ctx, escapeHTML(`Could not open Antigravity: ${friendlyErrorText(error)}. Your previous session remains selected.`));
+      }
+      return true;
+    }
+    if (targetPick.provider === "codex" || targetPick.provider === "claude") {
+      const provider = targetPick.provider === "codex" ? "codex" : "claude";
+      const elsewhere = sessionBusyElsewhere(contextKey, provider, targetPick.providerSessionId);
+      if (elsewhere) {
+        const message = sessionBusyElsewhereText(elsewhere);
+        await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+        return true;
+      }
+    }
     if (targetPick.provider === "hermes") {
       try {
         const target = await materializeProviderSessionPick(contextKey, targetPick, false);
@@ -5303,6 +5400,8 @@ ${message}`,
         currentThreadId !== (targetPick.providerSessionId ?? null);
       let stagedRuntime: CodexSessionRuntime | undefined;
       let switchCommitted = false;
+      const opening = targetPick.providerSessionId ? { lane: contextKey, threadId: targetPick.providerSessionId } : undefined;
+      if (opening) openingCodexSessions.add(opening);
       try {
         if (isProviderBusy(contextKey, "codex") && switchingCodexSession) {
           const refusal = codexBackgroundSwitchRefusal(contextKey, { swapping: runningTarget !== undefined });
@@ -5311,7 +5410,8 @@ ${message}`,
             return true;
           }
         }
-        let codexSession = previousRuntime;
+        await claimProviderSession(contextKey, "codex", targetPick.providerSessionId);
+        let codexSession = registry.get(contextKey);
         if (!runningTarget) {
           if (!codexSession || (switchingCodexSession && isProviderBusy(contextKey, "codex"))) {
             // Reopen the requested conversation before moving the current turn.
@@ -5380,6 +5480,7 @@ ${message}`,
         await safeReply(ctx, formatTelegramHTML(message), { fallbackText: message });
         return true;
       } finally {
+        if (opening) openingCodexSessions.delete(opening);
         if (stagedRuntime) {
           registry.disposeDetached(stagedRuntime);
         }
@@ -5432,6 +5533,8 @@ ${message}`,
     config, registry, sessions: agentSessions, runtime: options.hermesRuntime ?? new HermesRuntime(), runtimeFor: options.hermesRuntimeFor, profiles: options.hermesProfiles,
     persist: persistAgentSessionState,
     reply: (ctx, text) => safeReply(ctx, formatTelegramHTML(text), { fallbackText: text }),
+    edit: (ctx, id, text) => safeEditMessage(bot, ctx.chat!.id, id, formatTelegramHTML(text), { fallbackText: text }),
+    progressReply: (ctx, text) => sendTextMessage(ctx.api, ctx.chat!.id, text, { parseMode: undefined, messageThreadId: ctx.message?.message_thread_id }),
     prompt: (ctx, text) => {
       const input = bot.channels.prompt(ctx, text);
       return typeof input === "string" ? input : [input.text, input.stagedFileInstructions].filter(Boolean).join("\n\n");
@@ -5439,6 +5542,34 @@ ${message}`,
     artifacts: (ctx, folder) => ctx.chat ? deliverArtifacts(ctx, ctx.chat.id, folder, ctx.message?.message_thread_id) : Promise.resolve(),
     reaction: (ctx, state) => state === "failed" ? clearReaction(ctx) : setReaction(ctx, state === "working" ? "👀" : "👍"),
     typing: async (ctx) => { if (ctx.chat) await ctx.api.sendChatAction(ctx.chat.id, "typing"); },
+  });
+
+  const antigravity = new AntigravityController({
+    config, registry, sessions: agentSessions,
+    adapter: options.antigravityAdapter ?? new AntigravityProviderAdapter(path.join(config.workspace, ".telecode", "provider-state", "antigravity")),
+    persist: persistAgentSessionState,
+    reply: (ctx, text, keyboard) => safeReply(ctx, formatTelegramHTML(text), { fallbackText: text, replyMarkup: keyboard }),
+    edit: (ctx, id, text) => safeEditMessage(bot, ctx.chat!.id, id, formatTelegramHTML(text), { fallbackText: text }),
+    progressReply: (ctx, text) => sendTextMessage(ctx.api, ctx.chat!.id, text, { parseMode: undefined, messageThreadId: ctx.message?.message_thread_id }),
+    prompt: (ctx, text) => {
+      const input = bot.channels.prompt(ctx, text);
+      return typeof input === "string" ? { text: input } : { text: [input.text, input.stagedFileInstructions].filter(Boolean).join("\n\n"), imagePaths: input.imagePaths };
+    },
+    artifacts: (ctx, folder) => ctx.chat ? deliverArtifacts(ctx, ctx.chat.id, folder, ctx.message?.message_thread_id) : Promise.resolve(),
+    buffer: (sessionId, text) => { outputBuffer.append(sessionId, { kind: "assistant", text, priority: false }); },
+    reaction: (ctx, state) => state === "failed" ? clearReaction(ctx) : setReaction(ctx, state === "working" ? "👀" : "👍"),
+    typing: async (ctx) => { if (ctx.chat) await ctx.api.sendChatAction(ctx.chat.id, "typing"); },
+    clearPicks: clearProviderSessionPicks,
+    beforeSelect: async (lane) => {
+      if (isProviderBusy(lane, "codex")) {
+        const refusal = moveRunningCodexTurnToBackground(lane, { swapping: true });
+        if (refusal) throw new Error(refusal);
+      }
+      if (isProviderBusy(lane, "claude")) {
+        const refusal = await moveRunningClaudeTurnToBackground(lane, { swapping: true });
+        if (refusal) throw new Error(refusal);
+      }
+    },
   });
 
   bot.use(async (ctx, next) => {
@@ -5455,10 +5586,35 @@ ${message}`,
     await next();
   });
 
-  // Guests (other people's numbers granted on a channel) use the same commands as
-  // the owner, filtered: only the agents in their grant, always in their own
-  // folder, only their own conversations. Settings, workspaces, search, jobs,
-  // menus and the owner's sessions are not reachable for them.
+  const answerAsyncQuestion = async (ctx: Context, lane: string | null | undefined, text: string | undefined): Promise<boolean> => {
+    const replyId = ctx.message?.reply_to_message?.message_id;
+    const replied = lane && replyId !== undefined ? asyncQuestionMessages.get(`${lane}:${replyId}`) : undefined;
+    const selected = lane && registry.getActiveProvider(lane) === "codex" ? asyncQuestionSessions.get(lane) : undefined;
+    const questionSession = replied?.session ?? (replyId === undefined && lane && registry.get(lane) === selected ? selected : undefined);
+    if (replied && text && !text.startsWith("/") && (!questionSession?.isProcessing() || replied.expires < Date.now())) {
+      await safeReply(ctx, "That question's turn has finished. Select its session to continue the conversation.");
+      return true;
+    }
+    if (lane && text && !text.startsWith("/") && questionSession?.isProcessing() && questionSession.steer) {
+      try {
+        await questionSession.steer(`Answer to your pending question:\n\n${text}`);
+        if (asyncQuestionSessions.get(lane) === questionSession) asyncQuestionSessions.delete(lane);
+        for (const [key, question] of asyncQuestionMessages) if (key.startsWith(lane + ":") && question.session === questionSession) asyncQuestionMessages.delete(key);
+        await setReaction(ctx, "👀");
+      } catch (error) {
+        await safeReply(ctx, escapeHTML(`Your answer did not reach the running turn: ${friendlyErrorText(error)}. Please send it again.`));
+      }
+      return true;
+    }
+    return false;
+  };
+  bot.use(async (ctx, next) => {
+    if (await userQuestions.handle(ctx)) return;
+    if (await answerAsyncQuestion(ctx, contextKeyFromCtx(ctx), ctx.message?.text?.trim())) return;
+    await next();
+  });
+  // Guests use only their granted agents and their own conversations. Question
+  // replies above are still restricted to their authorized chat context.
   const guestAgent = (lane: TelegramContextKey): string =>
     hermes.currentAgent(lane) ?? registry.getActiveProvider(lane);
   /** "Hermes:Default" -> "hermes", "hermes:social" -> "hermes:social", "codex" -> "codex". */
@@ -5467,6 +5623,7 @@ ${message}`,
     return value === "hermes:default" ? "hermes" : value;
   };
   const useGuestAgent = async (lane: TelegramContextKey, agent: string, home: string, fresh = false): Promise<void> => {
+    if (agent === "antigravity" || agent === "agy") throw new Error("This Antigravity Google login is available only in the owner's interactive chats.");
     if (agent.startsWith("hermes")) {
       const profile = hermesProfile(agent);
       if (fresh) await hermes.fresh(lane, home, profile);
@@ -5495,7 +5652,7 @@ ${message}`,
       persistAgentSessionState();
     }
   };
-  const GUEST_PASSTHROUGH = new Set(["sessions", "switch", "use", "prev", "previous", "next"]);
+  const GUEST_PASSTHROUGH = new Set(["sessions", "switch", "use", "prev", "previous", "next", "verbosity", "velocity", "progress"]);
 
   bot.use(async (ctx, next) => {
     const grant = bot.channels.grant(ctx);
@@ -5572,8 +5729,45 @@ ${message}`,
   });
 
   bot.use(async (ctx, next) => {
+    if (ctx.callbackQuery?.data?.startsWith("agyperm:")) {
+      await antigravity.callback(ctx, ctx.callbackQuery.data); return;
+    }
+    const callbackLane = contextKeyFromCtx(ctx);
+    if (ctx.callbackQuery && callbackLane && registry.getActiveProvider(callbackLane) === "antigravity"
+      && /^(?:model_|effort_|launch|ws_|abort|codex_abort:)/.test(ctx.callbackQuery.data ?? "")) {
+      await ctx.answerCallbackQuery({ text: "Use the current Antigravity command instead of this old menu." }).catch(() => {}); return;
+    }
     const text = ctx.message?.text?.trim();
     if (!text) { await next(); return; }
+    if (callbackLane && registry.getActiveProvider(callbackLane) === "antigravity") {
+      const returning = /^\/(codex|claude)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
+      const setting = /^\/provider(?:@\w+)?\s+(codex|claude)$/i.exec(text);
+      const provider = (returning?.[1] ?? setting?.[1])?.toLowerCase();
+      if (provider) {
+        const rememberedId = provider === "claude"
+          ? claudeSessions.get(callbackLane)?.providerSessionId ?? claudeState?.get(callbackLane)?.sessionId
+          : registry.get(callbackLane)?.getInfo().threadId;
+        const candidates = agentSessions.listLaneSessions(callbackLane).filter(record => record.provider === provider);
+        // Refreshing imported history changes updatedAt, not the user's choice.
+        // Prefer the provider's parked/persisted conversation, then actual use.
+        const target = candidates.find(record => record.providerSessionId === rememberedId) ?? candidates
+          .sort((a, b) => Number(b.lastSelectedAt !== undefined) - Number(a.lastSelectedAt !== undefined)
+            || (b.lastSelectedAt ?? b.updatedAt) - (a.lastSelectedAt ?? a.updatedAt))[0];
+        if (target) {
+          await selectUnifiedAgentSession(ctx, callbackLane, target.id);
+          if (registry.getActiveProvider(callbackLane) !== provider) return;
+          if (setting) { agentSessions.setDefaultProvider(callbackLane, provider); persistAgentSessionState(); }
+          if (!returning?.[2] || provider === "codex") return;
+        }
+      }
+    }
+    if (callbackLane && registry.getActiveProvider(callbackLane) === "antigravity" && /^(?:use|switch)\s+\S+/i.test(text)) {
+      const selection = text.replace(/^(?:use|switch)\s+/i, "").trim();
+      const picks = sessionSelectionPicks(callbackLane, selection);
+      if (resolveProviderSessionPick(selection, picks, agentSessions.getLane(callbackLane)?.selectedSessionId) || findProviderSessionPickMatches(selection, picks).length) {
+        await selectUnifiedAgentSession(ctx, callbackLane, selection); return;
+      }
+    }
     const typing = /^\/typing(?:@\w+)?(?:\s+(on|off))?$/i.exec(text);
     if (typing && bot.channels.isChannel(ctx)) {
       try {
@@ -5592,6 +5786,11 @@ ${message}`,
       } catch (error) { await safeReply(ctx, escapeHTML(friendlyErrorText(error))); }
       return;
     }
+    try { if (await antigravity.handle(ctx, text)) return; }
+    catch (error) {
+      const message = `Antigravity: ${friendlyErrorText(error)} No automatic provider fallback.`;
+      await safeReply(ctx, escapeHTML(message), { fallbackText: message }); return;
+    }
     try { if (await hermes.handle(ctx, text)) return; }
     catch (error) {
       const message = `Hermes: ${friendlyErrorText(error)} No automatic provider fallback.`;
@@ -5609,9 +5808,9 @@ ${message}`,
       return;
     }
 
-    // Bare /model is TeleCode's own model report (chosen model, what it runs on, what
-    // new sessions start on); only Claude's argument form goes through to Claude.
-    if (/^\/model(?:@\w+)?$/iu.test(text)) {
+    // TeleCode resolves catalogue numbers before dispatching an exact choice to
+    // Claude. Passing argument forms straight through would send "3" as a model.
+    if (/^\/model(?:@\w+)?(?:\s|$)/iu.test(text)) {
       await next();
       return;
     }
@@ -5784,7 +5983,7 @@ ${message}`,
         `Selected provider: ${registry.getActiveProvider(contextKey)}`,
         `Default provider for new sessions: ${lane.defaultProvider}`,
         "",
-        "Use /provider codex, /provider claude or /provider hermes.",
+        "Use /provider codex, /provider claude, /provider hermes or /provider antigravity.",
       ].join("\n");
       await safeReply(ctx, formatTelegramHTML(plain), { fallbackText: plain });
       return;
@@ -5792,7 +5991,7 @@ ${message}`,
 
     const provider = parseProviderName(rawProvider);
     if (!provider || (provider !== "codex" && provider !== "claude")) {
-      const message = "Usage: /provider codex, /provider claude or /provider hermes";
+      const message = "Usage: /provider codex, /provider claude, /provider hermes or /provider antigravity";
       await safeReply(ctx, escapeHTML(message), { fallbackText: message });
       return;
     }
@@ -6325,6 +6524,9 @@ ${message}`,
       // number, without switching to it.
       const picks = sessionSelectionPicks(rawContextKey, stopArgument);
       const pick = resolveProviderSessionPick(stopArgument, picks, agentSessions.getLane(rawContextKey)?.selectedSessionId);
+      if (pick?.provider === "antigravity") {
+        await antigravity.stop(ctx, await materializeProviderSessionPick(rawContextKey, pick, false)); return;
+      }
       const backgroundCodex = pick ? findBackgroundCodexTurn(rawContextKey, pick) : undefined;
       const backgroundCodexTurn = backgroundCodex ? backgroundCodexTurns.get(backgroundCodex) : undefined;
       if (backgroundCodex && backgroundCodexTurn) {
@@ -7435,7 +7637,7 @@ ${message}`,
     if (!rawMode) {
       const current = registry.getProgressDelivery(contextKey);
       const plain = [
-        `Progress delivery for this Telegram context: ${current}`,
+        `Progress delivery for this chat context, across all providers: ${current}`,
         "",
         "Use /verbosity messages for separate progress messages.",
         "Use /verbosity edit for one rolling edited progress message.",
@@ -7885,20 +8087,20 @@ ${message}`,
 
     const rawText = ctx.message?.text ?? "";
     const query = rawText.replace(/^\/(?:find|search)(?:@\w+)?\s*/, "").trim();
-    if (!sessionSearch) {
-      const message = "Session search is unavailable because the better-sqlite3 module is not installed.";
-      await safeReply(ctx, escapeHTML(message), { fallbackText: message });
-      return;
-    }
     if (!query) {
-      const message = "Usage: /find <words>. Searches the full text of every Claude and Codex session, for example /find housing market. All words must appear in the same session.";
+      const message = "Usage: /find <words>. Searches Claude, Codex and saved TeleCode Antigravity messages, for example /find housing market. All words must appear in the same session.";
       await safeReply(ctx, escapeHTML(message), { fallbackText: message });
       return;
     }
 
-    const status = sessionSearch.status();
-    if (!status.ready) {
-      void sessionSearch.refresh().catch(() => undefined);
+    const agyEntries = antigravity.search(query).map(({ record, snippet }) => ({
+      pick: providerSessionPickFromAgentSession(record.laneKey === contextKey ? record : ensureAgentSessionRecord(contextKey, "antigravity", {
+        workspace: record.workspace, displayName: record.displayName, providerSessionId: record.providerSessionId, metadata: record.metadata, select: false,
+      })), snippet,
+    }));
+    const status = sessionSearch?.status();
+    if (status && !status.ready && !agyEntries.length) {
+      void sessionSearch!.refresh().catch(() => undefined);
       const progress = status.refreshing && status.pendingFiles > 0
         ? ` ${status.indexedFiles} sessions indexed, ${status.pendingFiles} still to go.`
         : ` ${status.indexedFiles} sessions indexed so far.`;
@@ -7908,13 +8110,14 @@ ${message}`,
     }
 
     try {
-      await sessionSearch.refresh();
+      if (status?.ready) await sessionSearch?.refresh();
     } catch {
       // Search proceeds on the last good index when a refresh fails.
     }
 
-    const result = sessionSearch.search(query, 30);
-    const entries = buildSearchResultPicks(contextKey, result.hits, 10);
+    const result = status?.ready ? sessionSearch!.search(query, 30) : { hits: [], totalMatches: 0 };
+    const indexedEntries = buildSearchResultPicks(contextKey, result.hits, 30);
+    const entries = (agyEntries.length ? [...indexedEntries, ...agyEntries].sort((a, b) => b.pick.updatedAt - a.pick.updatedAt) : indexedEntries).slice(0, 10);
     if (entries.length === 0) {
       const message = `No sessions matched "${query}". Every word must appear in the same session; try fewer or different words.`;
       await safeReply(ctx, escapeHTML(message), { fallbackText: message });
@@ -7924,8 +8127,9 @@ ${message}`,
     pendingAgentSessionPicks.set(contextKey, entries.map((entry) => entry.pick));
     pendingAgentSessionPickSources.set(contextKey, "search");
     const selectedSessionId = agentSessions.getLane(contextKey)?.selectedSessionId;
-    const shownNote = result.totalMatches > entries.length
-      ? `showing ${entries.length} of ${result.totalMatches}, newest first`
+    const totalMatches = result.totalMatches + agyEntries.length;
+    const shownNote = totalMatches > entries.length
+      ? `showing ${entries.length} of ${totalMatches}, newest first`
       : "newest first";
     const lines = [
       `Sessions matching "${query}" (${shownNote}):`,
@@ -8693,7 +8897,14 @@ ${message}`,
     const rawContextKey = contextKeyFromCtx(ctx);
     if (rawContextKey && isClaudeActive(rawContextKey)) {
       const rawText = ctx.message?.text ?? "";
-      const modelArg = rawText.replace(/^\/model(?:@\w+)?\s*/i, "").trim();
+      let modelArg = rawText.replace(/^\/model(?:@\w+)?\s*/i, "").trim();
+      try {
+        modelArg = modelPicker.resolveNumber(rawContextKey, modelPickerScope(rawContextKey, "claude"), modelArg) ?? modelArg;
+      } catch (error) {
+        const message = friendlyErrorText(error);
+        await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+        return;
+      }
       const vendorHit = modelArg ? resolveVendorModel(modelArg) : null;
       if (vendorHit) {
         await handleVendorModelForClaude(ctx, rawContextKey, vendorHit);
@@ -8708,6 +8919,17 @@ ${message}`,
           registry.getClaudeDefaultModel(),
       );
       if (!modelArg) {
+        const catalog = await claudeAdapter?.listModels?.({ refresh: true });
+        const choices = [
+          ...(catalog ?? []).map(model => ({ value: model.value,
+            label: `${model.displayName} (${model.value})${model.resolvedModel ? `, currently ${model.resolvedModel}` : ""}` })),
+          ...listVendorModels().filter(model => model.claude).flatMap(model => {
+            const resolved = resolveVendorModel(model.slug)!;
+            return isVendorAvailable(resolved.vendor, { workspace: config.workspace })
+              ? [{ value: model.slug, label: describeVendorModel(resolved) }] : [];
+          }),
+        ];
+        modelPicker.show(rawContextKey, modelPickerScope(rawContextKey, "claude"), choices.map(choice => choice.value));
         const [currentLine, ...observedLines] = await claudeModelLines(
           currentModel,
           currentDescriptor?.metadata?.observedModel,
@@ -8716,18 +8938,15 @@ ${message}`,
           `Claude ${currentLine}`,
           ...observedLines,
           `New sessions start on: ${await describeClaudeModel(registry.getClaudeDefaultModel())}`,
-          "Use /model fable, /model sonnet, /model opus, /model haiku, /model best, or /model default to change the active Claude session and the model new sessions start on.",
+          ...choices.map((choice, index) => `${index + 1}. ${choice.label}`),
+          ...(!catalog?.length ? ["Claude's native catalogue could not be read. Run /model again to retry; known model names still work."] : []),
+          "Use /model NUMBER or /model NAME to change the active Claude session and the model new sessions start on. /model default restores the default.",
         ].filter((line): line is string => Boolean(line)).join("\n");
         await safeReply(ctx, formatTelegramHTML(message), { fallbackText: message });
         return;
       }
       if (!requestedModel) {
         const message = "Usage: /model fable, /model sonnet, /model opus, /model haiku, /model best, or /model default.";
-        await safeReply(ctx, escapeHTML(message), { fallbackText: message });
-        return;
-      }
-      if (isProviderBusy(rawContextKey, "claude")) {
-        const message = "Cannot change Claude model while a Claude prompt is running. Use /stop first.";
         await safeReply(ctx, escapeHTML(message), { fallbackText: message });
         return;
       }
@@ -8749,7 +8968,30 @@ ${message}`,
       return;
     }
 
-    const models = session.listModels();
+    const rawText = ctx.message?.text ?? "";
+    let modelArg = rawText.replace(/^\/model(?:@\w+)?\s*/i, "").trim();
+    let numberedModel: string | undefined;
+    try {
+      numberedModel = modelPicker.resolveNumber(contextKey, modelPickerScope(contextKey, "codex"), modelArg);
+      modelArg = numberedModel ?? modelArg;
+    } catch (error) {
+      const message = friendlyErrorText(error);
+      await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+      return;
+    }
+    let models = session.listModels();
+    let catalogNotice = "";
+    if (!modelArg && session.refreshModels) {
+      try { models = await session.refreshModels(); }
+      catch { catalogNotice = "Could not refresh Codex's catalogue. Showing the last local catalogue; run /model to retry."; }
+    }
+    models = [...models];
+    for (const model of listVendorModels().filter(model => model.codex)) {
+      const resolved = resolveVendorModel(model.slug)!;
+      if (!models.some(entry => entry.slug === model.slug) && isVendorAvailable(resolved.vendor, { workspace: config.workspace })) {
+        models.push({ slug: model.slug, displayName: describeVendorModel(resolved) });
+      }
+    }
     if (models.length === 0) {
       await safeReply(ctx, escapeHTML("No models available."), {
         fallbackText: "No models available.",
@@ -8757,8 +8999,6 @@ ${message}`,
       return;
     }
 
-    const rawText = ctx.message?.text ?? "";
-    const modelArg = rawText.replace(/^\/model(?:@\w+)?\s*/i, "").trim();
     if (modelArg) {
       // Vendor models are not in the Codex catalog, so they are resolved first.
       // Naming one switches the endpoint as well as the model.
@@ -8790,7 +9030,7 @@ ${message}`,
         return;
       }
 
-      const slug = resolveModelSlug(modelArg, models);
+      const slug = numberedModel ?? resolveModelSlug(modelArg, models);
       if (!slug) {
         const available = [
           ...models.map((m) => m.slug),
@@ -8820,6 +9060,7 @@ ${message}`,
       callbackData: `model_${model.slug}`,
     }));
     pendingModelButtons.set(contextKey, modelButtons);
+    modelPicker.show(contextKey, modelPickerScope(contextKey, "codex"), models.map(model => model.slug));
     const keyboard = paginateKeyboard(modelButtons, 0, "model");
 
     // Enumerate models in the message text so the picker works without buttons.
@@ -8837,14 +9078,16 @@ ${message}`,
       [
         `<b>Current model:</b> <code>${escapeHTML(currentModel)}</code>`,
         "",
-        "Models for new threads. Send /model &lt;name&gt; to select:",
+        "Send /model NUMBER or /model NAME to select:",
+        ...(catalogNotice ? [escapeHTML(catalogNotice)] : []),
         ...htmlModelLines,
       ].join("\n"),
       {
         fallbackText: [
           `Current model: ${currentModel}`,
           "",
-          "Models for new threads. Send /model <name> to select:",
+          "Send /model NUMBER or /model NAME to select:",
+          ...(catalogNotice ? [catalogNotice] : []),
           ...plainModelLines,
         ].join("\n"),
         replyMarkup: keyboard,
@@ -9571,8 +9814,9 @@ ${message}`,
       return;
     }
 
-    const contextSession = isClaudeActive(rawContextKey) ? undefined : await getContextSession(ctx);
-    if (!isClaudeActive(rawContextKey) && !contextSession) {
+    const antigravityActive = registry.getActiveProvider(rawContextKey) === "antigravity";
+    const contextSession = isClaudeActive(rawContextKey) || antigravityActive ? undefined : await getContextSession(ctx);
+    if (!isClaudeActive(rawContextKey) && !antigravityActive && !contextSession) {
       return;
     }
 
@@ -9636,6 +9880,7 @@ ${message}`,
     }
 
     let promptText = transcript;
+    if (userQuestions.answer(contextKey, transcript, ctx.message.reply_to_message?.message_id) || await answerAsyncQuestion(ctx, contextKey, transcript)) return;
     if (keptAudioPath) {
       const hint = degenerateTranscriptHint(transcript);
       promptText += `\n\n[Voice message audio saved at: ${keptAudioPath}${hint ? `. ${hint}` : ""}]`;
@@ -9643,7 +9888,9 @@ ${message}`,
 
     clearProviderSessionPicks(contextKey);
     lastPromptInput.set(contextKey, transcript);
-    if (isClaudeActive(contextKey)) {
+    if (registry.getActiveProvider(contextKey) === "antigravity") {
+      await antigravity.submit(ctx, { text: promptText });
+    } else if (isClaudeActive(contextKey)) {
       // handleClaudePrompt queues internally when the Claude lane is busy.
       await setReaction(ctx, "👀");
       startClaudePrompt(ctx, contextKey, chatId, promptText);
@@ -9667,6 +9914,7 @@ ${message}`,
     originalName: string,
     mimeType: string,
     fileSize: number | undefined,
+    provider: "claude" | "antigravity" = "claude",
   ): Promise<void> {
     const chatId = ctx.chat!.id;
     if (fileSize && fileSize > config.maxFileSize) {
@@ -9687,7 +9935,7 @@ ${message}`,
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       stagedFile = await stageFile(buffer, originalName, mimeType, {
         workspace: config.workspace,
-        turnId: `claude-${stamp}`,
+        turnId: `${provider}-${stamp}`,
         maxFileSize: config.maxFileSize,
       });
     } catch (error) {
@@ -9707,13 +9955,22 @@ ${message}`,
     const promptText = caption ? `${caption}\n\n${fileNote}` : `The user sent a file without a message.\n\n${fileNote}`;
     clearProviderSessionPicks(contextKey);
     lastPromptInput.set(contextKey, caption || stagedFile.safeName);
-    await setReaction(ctx, "👀");
-    startClaudePrompt(ctx, contextKey, chatId, promptText);
+    if (provider === "antigravity") {
+      await antigravity.submit(ctx, { text: promptText, ...(mimeType.startsWith("image/") ? { imagePaths: [stagedFile.localPath] } : { filePaths: [stagedFile.localPath] }) });
+    } else {
+      await setReaction(ctx, "👀");
+      startClaudePrompt(ctx, contextKey, chatId, promptText);
+    }
   }
 
   bot.on("message:photo", async (ctx) => {
     const rawContextKey = contextKeyFromCtx(ctx);
     if (!rawContextKey) {
+      return;
+    }
+    if (registry.getActiveProvider(rawContextKey) === "antigravity") {
+      const photo = ctx.message.photo[ctx.message.photo.length - 1];
+      if (photo) await forwardUploadToClaude(ctx, rawContextKey, photo.file_id, `photo-${Date.now()}.jpg`, "image/jpeg", photo.file_size, "antigravity");
       return;
     }
     if (isClaudeActive(rawContextKey)) {
@@ -9789,6 +10046,10 @@ ${message}`,
     }
     const doc = uploadedFileFromMessage(ctx.message);
     if (!doc) {
+      return;
+    }
+    if (registry.getActiveProvider(rawContextKey) === "antigravity") {
+      await forwardUploadToClaude(ctx, rawContextKey, doc.file_id, doc.file_name ?? "document", doc.mime_type ?? "application/octet-stream", doc.file_size, "antigravity");
       return;
     }
     if (isClaudeActive(rawContextKey)) {
@@ -10957,12 +11218,16 @@ export function resolveModelSlug(raw: string, models: Array<{ slug: string; disp
   const value = raw.trim();
   const normalized = normalizeModelName(value);
   const aliases: Record<string, string> = {
-    codexterra: "gpt-5.6-terra",
-    codextera: "gpt-5.6-terra",
+    codexterra: "gpt-6.1-terra",
+    codextera: "gpt-6.1-terra",
     codex56terra: "gpt-5.6-terra",
     codex56tera: "gpt-5.6-terra",
-    terra: "gpt-5.6-terra",
-    tera: "gpt-5.6-terra",
+    codex61terra: "gpt-6.1-terra",
+    codex61tera: "gpt-6.1-terra",
+    "61terra": "gpt-6.1-terra",
+    "61tera": "gpt-6.1-terra",
+    terra: "gpt-6.1-terra",
+    tera: "gpt-6.1-terra",
     codexluna: "gpt-6-luna",
     codex56luna: "gpt-5.6-luna",
     codex6luna: "gpt-6-luna",
@@ -10974,11 +11239,15 @@ export function resolveModelSlug(raw: string, models: Array<{ slug: string; disp
     "6sol": "gpt-6-sol",
     codex61sol: "gpt-6.1-sol",
     "61sol": "gpt-6.1-sol",
+    codex62sol: "gpt-6.2-sol",
+    "62sol": "gpt-6.2-sol",
     sol: "gpt-6.1-sol",
-    codexastra: "gpt-6-astra",
+    codexastra: "gpt-6.2-astra",
     codex6astra: "gpt-6-astra",
     "6astra": "gpt-6-astra",
-    astra: "gpt-6-astra",
+    codex62astra: "gpt-6.2-astra",
+    "62astra": "gpt-6.2-astra",
+    astra: "gpt-6.2-astra",
   };
   const aliased = aliases[normalized];
   if (aliased && models.some((model) => model.slug === aliased)) {
@@ -11290,7 +11559,7 @@ function providerSessionPickFromAgentSession(session: AgentSessionRecord): Provi
     provider: session.provider,
     title,
     workspace: session.workspace,
-    updatedAt: session.updatedAt,
+    updatedAt: session.provider === "antigravity" && !session.lastSelectedAt && typeof session.metadata?.providerUpdatedAt === "number" ? session.metadata.providerUpdatedAt : session.updatedAt,
     createdAt: typeof session.metadata?.providerCreatedAt === "number" ? session.metadata.providerCreatedAt : session.createdAt,
     lastSelectedAt: session.lastSelectedAt,
     status: session.status,
@@ -11517,6 +11786,8 @@ function formatProviderDisplayName(provider: AgentProviderKind): string {
       return "Codex";
     case "claude":
       return "Claude";
+    case "antigravity":
+      return "Antigravity";
     default:
       return provider;
   }

@@ -174,6 +174,24 @@ describe("SessionRegistry", () => {
     );
   });
 
+  it("keeps progress preferences per context across providers, restarts and channel binding", () => {
+    const cfg = createConfig();
+    const registry = new SessionRegistry(cfg);
+    registry.setProgressDelivery("123", "edit");
+    registry.initializeProgressDelivery("whatsapp:owner", "messages");
+    for (const provider of ["claude", "hermes", "antigravity", "codex"] as const) {
+      registry.setActiveProvider("123", provider);
+      expect(registry.getProgressDelivery("123")).toBe("edit");
+    }
+    const restored = new SessionRegistry(cfg);
+    restored.initializeProgressDelivery("123", "messages");
+    expect(restored.getProgressDelivery("123")).toBe("edit");
+    expect(restored.getProgressDelivery("whatsapp:owner")).toBe("messages");
+    restored.setProgressDelivery("whatsapp:owner", "edit");
+    restored.initializeProgressDelivery("whatsapp:owner", "messages");
+    expect(new SessionRegistry(cfg).getProgressDelivery("whatsapp:owner")).toBe("edit");
+  });
+
   it("returns the same session instance for the same context key", async () => {
     const registry = new SessionRegistry(createConfig());
 

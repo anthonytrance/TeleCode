@@ -324,7 +324,7 @@ export async function recoverSdkContextFromTranscript(
   }
 }
 
-/** Absolute ceiling on one parked query, whatever the traffic. */
+/** Base ceiling on one park window. The window restarts when a woken turn ends. */
 export const PARK_HARD_CAP_MS = 30 * 60_000;
 
 /** How long a new turn waits for the parked drain to let go before giving up on it. */
@@ -355,9 +355,12 @@ export const PARK_FLUSH_MAX_HOLD_MS = 30_000;
  * Claude Code ends the turn the moment it launches a background task and re-enters
  * itself when the task notification arrives. That gap is routinely longer than the
  * idle timeout, so such a park must outlive it, but not forever: each live park
- * holds a CLI process open.
+ * holds a CLI process open. A background task itself may run for two hours at
+ * most, so the margin lets it report its own timeout before the park closes. The
+ * window restarts whenever a woken turn ends, so tasks can be chained. It is also
+ * how long a working turn may stay silent before it counts as hung.
  */
-export const PARK_PENDING_TASK_CAP_MS = 60 * 60_000;
+export const PARK_PENDING_TASK_CAP_MS = 130 * 60_000;
 
 const TASK_ID_OPEN = "<task-id>";
 const TASK_ID_CLOSE = "</task-id>";
@@ -431,6 +434,11 @@ export class ParkedQuery implements AsyncIterable<SdkMessageLike> {
   /** True while the parked CLI is mid-turn, i.e. genuinely working right now. */
   get isActive(): boolean {
     return this.active;
+  }
+
+  /** True when something outside the drain ended this query on purpose (/stop, dispose, model switch). */
+  get closedFromOutside(): boolean {
+    return this.closed || this.inputController?.isClosed === true;
   }
 
   setActive(active: boolean): void {
@@ -744,7 +752,16 @@ async function drainParkedSdkQuery(args: {
   jobId: string;
 }): Promise<void> {
   const startedAt = Date.now();
+  let windowStartedAt = startedAt;
   let effectiveHardCapMs = args.hardCapMs;
+  let lastMessageAt = startedAt;
+  let timedOut = false;
+  // Each finished turn starts a fresh window, so a turn that answers one watcher
+  // and starts the next does not inherit an almost expired deadline.
+  const restartWindow = (): void => {
+    windowStartedAt = Date.now();
+    effectiveHardCapMs = args.hardCapMs;
+  };
   const sessionLabel = args.handle.providerSessionId ?? args.sessionId;
   const flushDebounceMs = args.flushDebounceMs ?? PARK_FLUSH_DEBOUNCE_MS;
   const flushMaxHoldMs = args.flushMaxHoldMs ?? PARK_FLUSH_MAX_HOLD_MS;
@@ -761,6 +778,7 @@ async function drainParkedSdkQuery(args: {
     }
     active = next;
     args.handle.setActive(next);
+    if (!next) restartWindow();
     bridgeLog("park", `parked cli ${next ? "busy" : "idle"} session=${sessionLabel}`);
     args.onActivityChanged?.(next);
   };
@@ -794,15 +812,19 @@ async function drainParkedSdkQuery(args: {
       if (awaitingTask) effectiveHardCapMs = Math.max(effectiveHardCapMs, PARK_PENDING_TASK_CAP_MS);
       // Completing a long task must not shrink its deadline back below its
       // already elapsed age, or the follow-up is discarded before it can run.
-      const capRemaining = effectiveHardCapMs - (now - startedAt);
+      const capRemaining = effectiveHardCapMs - (now - windowStartedAt);
       // Finishing a task removes it from the live snapshot before its follow-up
       // model call emits text. Keep that handoff alive, then keep a running turn
-      // alive through quiet model/tool intervals. The hard cap still bounds both.
+      // alive through quiet model/tool intervals. The cap bounds waiting only: a
+      // working turn is never cut off for its age, just for a hang-length silence.
       const continuationRemaining = Math.max(0, (continuationDeadline ?? 0) - now);
-      const idleRemaining = awaitingTask || active
-        ? capRemaining
-        : Math.min(Math.max(args.parkIdleMs, continuationRemaining), capRemaining);
+      const idleRemaining = active
+        ? Math.max(args.hardCapMs, PARK_PENDING_TASK_CAP_MS) - (now - lastMessageAt)
+        : awaitingTask
+          ? capRemaining
+          : Math.min(Math.max(args.parkIdleMs, continuationRemaining), capRemaining);
       if (idleRemaining <= 0) {
+        timedOut = true;
         break;
       }
       // Text waiting to be grouped shortens the wait. Timing out on THAT deadline
@@ -835,6 +857,7 @@ async function drainParkedSdkQuery(args: {
           continue;
         }
         // Park went quiet (or hit its cap). The park is over.
+        timedOut = true;
         break;
       }
       if (outcome.result.done) {
@@ -842,6 +865,7 @@ async function drainParkedSdkQuery(args: {
         break;
       }
       const message = outcome.result.value;
+      lastMessageAt = Date.now();
       if (args.handle.trackMessage(message)) {
         continuationDeadline = Date.now() + PARK_TASK_HANDOFF_MS;
       }
@@ -933,6 +957,7 @@ async function drainParkedSdkQuery(args: {
         }
         flushText();
         setActive(false);
+        restartWindow();
         if (resultText) {
           args.onEvent({
             type: "assistant_message_complete", sessionId: args.sessionId, jobId: args.jobId, text: resultText,
@@ -950,6 +975,26 @@ async function drainParkedSdkQuery(args: {
     );
   } finally {
     setActive(false);
+    const abandonedTasks = args.handle.pendingTaskCount;
+    if (abandonedTasks > 0 && !args.handle.handoverRequested && !args.handle.closedFromOutside) {
+      // Closing the CLI ends its watchers, and nothing else would ever say so.
+      const tasks = abandonedTasks === 1 ? "a background task was" : `${abandonedTasks} background tasks were`;
+      const cause = timedOut
+        ? "it reached TeleCode's waiting limit"
+        : "the Claude process ended";
+      bridgeLog("park", `park closed with ${abandonedTasks} background task(s) pending session=${sessionLabel}`);
+      try {
+        args.onEvent({
+          type: "assistant_message_complete",
+          sessionId: args.sessionId,
+          jobId: args.jobId,
+          text: `TeleCode notice: this Claude session was closed while ${tasks} still running, because ${cause}. ` +
+            "You will not get an automatic report; send a message to check the result.",
+        });
+      } catch {
+        // A failed notice must never block teardown.
+      }
+    }
     // Close BEFORE releasing the drain: a takeOver() waiting on drainFinished then
     // observes the closed handle and opens a fresh query instead of pushing a
     // prompt into a stream nobody is reading.

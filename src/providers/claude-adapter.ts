@@ -840,8 +840,8 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
    * Claude Code's model list, including the exact model each alias maps to right now.
    * Cached for a few minutes; undefined when Claude Code cannot be asked.
    */
-  async listModels(): Promise<ClaudeModelInfo[] | undefined> {
-    if (this.modelCatalog && Date.now() - this.modelCatalog.fetchedAt < MODEL_CATALOG_TTL_MS) {
+  async listModels(options?: { refresh?: boolean }): Promise<ClaudeModelInfo[] | undefined> {
+    if (!options?.refresh && this.modelCatalog && Date.now() - this.modelCatalog.fetchedAt < MODEL_CATALOG_TTL_MS) {
       return this.modelCatalog.models;
     }
     this.modelCatalogProbe ??= probeClaudeModels({

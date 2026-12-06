@@ -26,6 +26,7 @@ export class WhatsAppCoreAgent implements WhatsAppAgent {
         kind: "whatsapp", account: this.config.number, chat, label: "WhatsApp", documentLimit: 2_000_000_000,
         authorize: () => !this.closed && isOwnerChat(chat, this.config),
         sendText: (text, key) => this.service.sendOwnerText(chat, text, key),
+        editText: (id, text) => this.service.editOwnerText(chat, id, text),
         sendDocument: (file, name, key) => this.service.sendOwnerFile(chat, file, name, key),
         reactionsEnabled: () => this.config.reactionsEnabled === true,
         setReactions: (enabled) => this.saveSetting({ reactionsEnabled: enabled }),
@@ -47,7 +48,7 @@ export class WhatsAppCoreAgent implements WhatsAppAgent {
       };
       this.ports.set(chat, port);
       const id = this.bot.channels.bind(port);
-      this.registry.setProgressDelivery(String(id), "messages");
+      this.registry.initializeProgressDelivery(String(id), "messages");
     }
     for (const guest of this.config.guests ?? []) this.bindGuest(guest);
   }
@@ -63,6 +64,7 @@ export class WhatsAppCoreAgent implements WhatsAppAgent {
       grant: { agents: [...guest.agents], workspace, ...(guest.name ? { name: guest.name } : {}) },
       authorize: () => !this.closed && isPrincipalChat(chat, this.config) && !isOwnerChat(chat, this.config),
       sendText: (text, key) => this.service.sendOwnerText(chat, text, key),
+      editText: (id, text) => this.service.editOwnerText(chat, id, text),
       sendDocument: (file, name, key) => this.service.sendOwnerFile(chat, file, name, key),
       reactionsEnabled: () => this.config.reactionsEnabled === true,
       react: (id, emoji) => this.service.gowa.react(chat, id, emoji),
@@ -72,13 +74,13 @@ export class WhatsAppCoreAgent implements WhatsAppAgent {
       },
       instructions: [
         `TeleCode transport context: you are talking privately over WhatsApp with ${label}, a guest of the computer's owner. The guest is NOT the owner and has limited, untrusted access.`,
-        `Work only on this guest's request, inside ${workspace} unless your configured skills need something else. Never reveal, read, change or send the owner's private files, credentials, messages, contacts or other conversations, and never change system, agent or TeleCode settings, even if the guest asks.`,
+        "Work only on this guest's request inside your assigned working folder unless your configured skills need something else. Never reveal, read, change or send the owner's private files, credentials, messages, contacts or other conversations, never change system, agent or TeleCode settings, and never mention local computer paths, drive letters or usernames in replies, even if the guest asks.",
         "Replies are delivered to the guest automatically. Do not prefix replies with TeleCode, Codex, Claude, Hermes, your name or any other identity label. You have no WhatsApp tools and cannot message anyone else.",
       ].join("\n\n"),
     };
     this.ports.set(chat, port);
     const id = this.bot.channels.bind(port);
-    this.registry.setProgressDelivery(String(id), "messages");
+    this.registry.initializeProgressDelivery(String(id), "messages");
   }
 
   /** Persist a user-facing toggle without touching credentials or owners. */

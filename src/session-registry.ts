@@ -222,6 +222,10 @@ export class SessionRegistry {
     return this.metadata.get(contextKey)?.progressDelivery ?? this.config.progressDelivery;
   }
 
+  initializeProgressDelivery(contextKey: TelegramContextKey, mode: ProgressDelivery): void {
+    if (this.metadata.get(contextKey)?.progressDelivery === undefined) this.setProgressDelivery(contextKey, mode);
+  }
+
   setProgressDelivery(contextKey: TelegramContextKey, progressDelivery: ProgressDelivery): void {
     const previous = this.metadata.get(contextKey);
     this.metadata.set(contextKey, {

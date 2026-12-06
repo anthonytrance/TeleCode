@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { listModels, reviewerEnv, runPeerReview, validateRequest } from "../skills/peer-review/scripts/peer-review.mjs";
+import { codexArgs, filesNote, listModels, reviewerEnv, runPeerReview, validateRequest } from "../skills/peer-review/scripts/peer-review.mjs";
 
 const helper = fileURLToPath(new URL("../skills/peer-review/scripts/peer-review.mjs", import.meta.url));
 let workspace: string;
@@ -63,6 +63,9 @@ it("lists cached Codex offerings alongside a fresh Claude catalogue with per-mod
   const listed = await listModels(home, probeOptions);
   expect(listed.codex.models).toEqual([{ model: "visible-model", name: "Visible", efforts: ["low", "max"] }]);
   expect(listed.claude).toEqual({ fetchedAt: catalogue.fetchedAt, models: catalogue.models });
+  expect(listed.antigravity.humanRequestedOnly).toBe(true);
+  expect(listed.antigravity.auth).toBe("existing-cli-login");
+  expect(listed.antigravity.models).toEqual(catalogue.models);
   writeFileSync(path.join(workspace, "models.json"), JSON.stringify({ ok: true, fetchedAt: "later", models: [{ model: "future-model", efforts: ["medium"] }] }));
   const refreshed = await listModels(path.join(workspace, "missing"), probeOptions);
   expect(refreshed.codex.error).toMatch(/unreadable/);
@@ -95,6 +98,23 @@ it("requires caller choices rather than filling them from another session", () =
   expect(() => validateRequest(request({ effort: "ultra" }))).toThrow();
   expect(() => validateRequest(request({ timeoutMs: 0 }))).toThrow();
   expect(() => validateRequest(request({ permissionMode: "bypassPermissions" }))).toThrow();
+});
+
+it("requires an explicit human request for Antigravity, then uses the normal bounded reviewer path", async () => {
+  const untouched = path.join(workspace, "blocked-antigravity-receipts");
+  const result = await runPeerReview(request({ provider: "antigravity", model: "gemini-example", effort: "high" }), {
+    workerPath: path.join(workspace, "must-not-start.mjs"), receiptRoot: untouched,
+  });
+  expect(result.ok).toBe(false);
+  expect(result.code).toBe("invalid_request");
+  expect(result.error).toContain("explicit human request");
+  expect(existsSync(untouched)).toBe(false);
+  const first = await call(request({ provider: "antigravity", model: "gemini-4-neon", effort: "high", humanRequested: true }));
+  expect(first.ok).toBe(true);
+  expect(first.requested.provider).toBe("antigravity");
+  const second = await call(request({ provider: "antigravity", model: "gemini-4-neon", effort: "medium", humanRequested: true, resume: first.sessionId, prompt: "one requested follow-up" }));
+  expect(second.ok).toBe(true);
+  expect(second.sessionId).toBe(first.sessionId);
 });
 
 it("keeps authentication while removing competing bridge and inherited effort settings", () => {
@@ -188,4 +208,31 @@ it("runs through an installed skill junction and returns a structured CLI failur
   });
   expect(result.code).toBe(1);
   expect(JSON.parse(result.output).code).toBe("invalid_request");
+});
+
+it("passes media files only to reviewers that can open them, and only from inside cwd", () => {
+  const media = path.join(workspace, "media");
+  mkdirSync(media, { recursive: true });
+  for (const name of ["clip.mp4", "song.wav", "frame.png", "notes.txt"]) writeFileSync(path.join(media, name), "x");
+  const outside = mkdtempSync(path.join(os.tmpdir(), "telecode-peer-outside-"));
+  writeFileSync(path.join(outside, "far.mp4"), "x");
+  const clip = path.join(media, "clip.mp4"), song = path.join(media, "song.wav"), frame = path.join(media, "frame.png");
+
+  const agy = validateRequest(request({ provider: "antigravity", model: "gemini-4-neon", effort: "high", humanRequested: true, files: [clip, song, frame] }));
+  expect(agy.files.map((file: any) => file.kind)).toEqual(["video", "audio", "image"]);
+  expect(filesNote(agy)).toContain("clip.mp4 (video)");
+  expect(filesNote(agy)).toContain("never guess");
+  expect(filesNote(request())).toBe("");
+
+  expect(() => validateRequest(request({ files: [clip] }))).toThrow("claude cannot open video");
+  expect(() => validateRequest(request({ provider: "codex", files: [song] }))).toThrow("codex cannot open audio");
+  expect(() => validateRequest(request({ files: [path.join(media, "notes.txt")] }))).toThrow("Unsupported file type");
+  expect(() => validateRequest(request({ files: [path.join(outside, "far.mp4")] }))).toThrow("outside cwd");
+  expect(() => validateRequest(request({ files: [path.join(media, "missing.png")] }))).toThrow("File not found");
+  expect(() => validateRequest(request({ files: [] }))).toThrow("1 to 20");
+  expect(() => validateRequest(request({ files: ["media/frame.png"] }))).toThrow("absolute");
+
+  const args = codexArgs(validateRequest(request({ provider: "codex", model: "gpt-5", effort: "high", files: [frame] })));
+  expect(args.slice(-2)).toEqual([`--image=${frame}`, "-"]);
+  rmSync(outside, { recursive: true, force: true });
 });
