@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import Database from "better-sqlite3";
 
 import {
   buildFtsQuery,
@@ -115,6 +116,48 @@ describe("session search index", () => {
     const hits = index!.search("marimba").hits;
     expect(hits.map((hit) => hit.sessionId)).toEqual(["recent", "old"]);
     expect(hits[0]!.updatedAt).toBe(Date.parse("2026-07-01T10:00:00Z"));
+  });
+
+  it.each(["claude", "codex"])("keeps the start date separate from the last reply and metadata dates for %s", async (provider) => {
+    const createdAt = "2026-12-01T10:00:00Z", updatedAt = "2026-12-07T11:00:00Z";
+    const lines = provider === "claude" ? [
+      claudeUserLine("London reel request", { timestamp: createdAt }),
+      JSON.stringify({ type: "assistant", timestamp: updatedAt, message: { content: "London reel answer" } }),
+      JSON.stringify({ type: "custom-title", timestamp: "2026-12-08T12:00:00Z", customTitle: "London metadata edit" }),
+    ] : [
+      JSON.stringify({ type: "session_meta", timestamp: "2026-12-08T12:00:00Z", payload: { id: "london", timestamp: createdAt, cwd: "C:\\ws" } }),
+      JSON.stringify({ type: "response_item", timestamp: createdAt, payload: { type: "message", role: "user", content: "London reel request" } }),
+      JSON.stringify({ type: "response_item", timestamp: updatedAt, payload: { type: "message", role: "assistant", content: "London reel answer" } }),
+    ];
+    const file = provider === "claude" ? path.join(claudeDir(), "C--ws", "london.jsonl") : path.join(codexDir(), "2026", "07", "london.jsonl");
+    writeFileSync(file, lines.join("\n"));
+    const touched = new Date("2026-12-08T12:00:00Z"); utimesSync(file, touched, touched);
+    await index!.refresh();
+    expect(index!.search("London").hits[0]).toMatchObject({ createdAt: Date.parse(createdAt), updatedAt: Date.parse(updatedAt) });
+  });
+
+  it("upgrades an existing index schema and backfills conversation start dates", async () => {
+    mkdirSync(path.join(root, "state"), { recursive: true });
+    const db = new Database(path.join(root, "state", "session-index.sqlite"));
+    db.exec(`CREATE TABLE files (path TEXT PRIMARY KEY, provider TEXT NOT NULL, session_id TEXT NOT NULL,
+      workspace TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0,
+      mtime_ms REAL NOT NULL, size INTEGER NOT NULL);
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('extraction_version', '4'), ('ready', '1');`);
+    db.close();
+    writeFileSync(path.join(claudeDir(), "C--ws", "london.jsonl"), claudeUserLine("London reel request", { timestamp: "2026-12-01T10:00:00Z" }));
+    expect(index!.status().ready).toBe(false);
+    await index!.refresh();
+    expect(index!.status().ready).toBe(true);
+    expect(index!.search("London").hits[0]!.createdAt).toBe(Date.parse("2026-12-01T10:00:00Z"));
+  });
+
+  it("does not invent conversation dates from file modification times", async () => {
+    writeFileSync(path.join(claudeDir(), "C--ws", "undated.jsonl"), claudeUserLine("London reel request"));
+    await index!.refresh();
+    const hit = index!.search("London").hits[0]!;
+    expect(hit.createdAt).toBeUndefined();
+    expect(hit.updatedAt).toBe(0);
   });
 
   it.each(["claude", "codex"])("excludes injected context and generated titles from %s matches", async (provider) => {

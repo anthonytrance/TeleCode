@@ -141,11 +141,23 @@ export class AntigravityController {
     }
     for (const row of this.nativeRows.rows) {
       if (typeof row.sessionId !== "string") continue;
-      if (this.hooks.sessions.listLaneSessions(lane).some(record => record.provider === "antigravity" && record.providerSessionId === row.sessionId)) continue;
+      const existing = this.hooks.sessions.listLaneSessions(lane).find(record => record.provider === "antigravity" && record.providerSessionId === row.sessionId);
+      const updatedAt = Date.parse(row.updatedAt);
+      const createdAt = Date.parse(row.createdAt);
+      const dates = {
+        ...(Number.isFinite(updatedAt) && updatedAt > 0 ? { providerUpdatedAt: updatedAt } : {}),
+        ...(Number.isFinite(createdAt) && createdAt > 0 ? { providerCreatedAt: createdAt } : {}),
+      };
+      if (existing) {
+        if (Object.entries(dates).some(([key, value]) => existing.metadata?.[key] !== value)) {
+          this.hooks.sessions.updateMetadata(existing.id, { ...existing.metadata, ...dates });
+        }
+        continue;
+      }
       const workspace = String(row.cwd ?? this.hooks.config.workspace).replace(/^\/(?=[a-z]:[\\/])/i, "");
       this.hooks.sessions.createSession(lane, "antigravity", { workspace, providerSessionId: row.sessionId,
         displayName: row.title ?? "Antigravity", select: false,
-        metadata: { providerUpdatedAt: Date.parse(row.updatedAt) || Date.now() } });
+        metadata: { ...dates, providerImported: true } });
     }
     this.hooks.persist();
   }
@@ -193,7 +205,7 @@ export class AntigravityController {
     try { await this.hooks.beforeSelect(lane); }
     catch (error) { await this.hooks.adapter.dispose(info.id); throw error; }
     const record = this.hooks.sessions.createSession(lane, "antigravity", { id: info.id, workspace, displayName: info.displayName,
-      providerSessionId: info.providerSessionId, metadata: info.metadata });
+      providerSessionId: info.providerSessionId, metadata: { ...info.metadata, providerCreatedAt: info.createdAt } });
     this.hooks.registry.setActiveProvider(lane, "antigravity");
     this.hooks.clearPicks(lane); this.hooks.persist();
     await this.retireIdle(lane, record.id);
@@ -516,20 +528,38 @@ export class AntigravityController {
     queue!.pop();
     await this.say(ctx, steer ? "Queued message sent as guidance." : "Queued message dropped.");
   }
-  search(query: string): Array<{ record: AgentSessionRecord; snippet: string }> {
+  /** Conversation dates must not use the bridge record's metadata-update clock. */
+  sessionDates(record: AgentSessionRecord, history = record.providerSessionId ? this.hooks.adapter.history(record.providerSessionId) : []) {
+    const times = history.map(message => message.at).filter(at => typeof at === "number" && Number.isFinite(at) && at > 0);
+    const providerCreatedAt = record.metadata?.providerCreatedAt;
+    const providerUpdatedAt = record.metadata?.providerUpdatedAt;
+    const nativeCreatedAt = typeof providerCreatedAt === "number" && Number.isFinite(providerCreatedAt) && providerCreatedAt > 0 ? providerCreatedAt : undefined;
+    const nativeUpdatedAt = typeof providerUpdatedAt === "number" && Number.isFinite(providerUpdatedAt) && providerUpdatedAt > 0 ? providerUpdatedAt : undefined;
+    // Imported records start at discovery time. An original local creation date
+    // is usable only if it does not come after the native conversation activity.
+    const localCreatedAt = record.metadata?.providerImported !== true && (nativeUpdatedAt === undefined || record.createdAt <= nativeUpdatedAt)
+      ? record.createdAt : undefined;
+    const firstMessageAt = times.length ? Math.min(...times) : undefined;
+    const earliest = Math.min(nativeCreatedAt ?? Infinity, localCreatedAt ?? Infinity, firstMessageAt ?? Infinity);
+    const createdAt = Number.isFinite(earliest) ? earliest : 0;
+    const updatedAt = times.length ? Math.max(...times) : nativeUpdatedAt ?? 0;
+    return { createdAt, updatedAt };
+  }
+  search(query: string): Array<{ record: AgentSessionRecord; snippet: string; createdAt: number; updatedAt: number }> {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     if (!words.length) return [];
-    const results: Array<{ record: AgentSessionRecord; snippet: string }> = [];
+    const results: Array<{ record: AgentSessionRecord; snippet: string; createdAt: number; updatedAt: number }> = [];
     const seen = new Set<string>();
     for (const lane of this.hooks.sessions.listLanes()) for (const record of this.hooks.sessions.listLaneSessions(lane.laneKey)) {
       if (record.provider !== "antigravity" || !record.providerSessionId || seen.has(record.providerSessionId)) continue;
       seen.add(record.providerSessionId);
-      const text = [record.displayName ?? "", ...this.hooks.adapter.history(record.providerSessionId).map(message => stripOutputFilesInstruction(message.text))].join("\n");
+      const history = this.hooks.adapter.history(record.providerSessionId);
+      const text = [record.displayName ?? "", ...history.map(message => stripOutputFilesInstruction(message.text))].join("\n");
       if (!words.every(word => text.toLowerCase().includes(word))) continue;
       const start = Math.max(0, text.toLowerCase().indexOf(words[0]) - 70);
-      results.push({ record, snippet: text.slice(start, start + 240).replace(/\s+/g, " ") });
+      results.push({ record, ...this.sessionDates(record, history), snippet: text.slice(start, start + 240).replace(/\s+/g, " ") });
     }
-    return results.sort((a, b) => b.record.updatedAt - a.record.updatedAt);
+    return results.sort((a, b) => b.updatedAt - a.updatedAt);
   }
   async dispose(): Promise<void> {
     this.disposed = true; this.queued.clear();

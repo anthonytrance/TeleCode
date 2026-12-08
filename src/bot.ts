@@ -4968,6 +4968,8 @@ ${message}`,
             createdAt: transcript.createdAt,
           };
         }
+      } else if (session.provider === "antigravity") {
+        pick = { ...pick, ...antigravity.sessionDates(session) };
       }
       picksByKey.set(providerSessionPickKey(pick), pick);
     }
@@ -8173,14 +8175,15 @@ ${message}`,
           title: hit.title,
           cwd: hit.workspace,
           model: null,
-          createdAt: new Date(hit.updatedAt),
+          createdAt: new Date(hit.createdAt ?? 0),
           updatedAt: new Date(hit.updatedAt),
           firstUserMessage: "",
         };
         const tracked = trackedSessions.get(`codex:${hit.sessionId}`);
         const pick = tracked ? providerSessionPickFromAgentSession(tracked) : providerSessionPickFromCodexThread(thread);
         entries.push({
-          pick: { ...pick, ...(hit.title ? { title: cleanProviderSessionTitle(hit.title) } : {}), updatedAt: hit.updatedAt },
+          pick: { ...pick, ...(hit.title ? { title: cleanProviderSessionTitle(hit.title) } : {}),
+            createdAt: hit.createdAt ?? thread.createdAt.getTime(), updatedAt: hit.updatedAt },
           snippet: hit.snippet,
         });
         continue;
@@ -8191,12 +8194,12 @@ ${message}`,
       }
       const tracked = trackedSessions.get(`claude:${hit.sessionId}`);
       entries.push({
-        pick: tracked ? { ...providerSessionPickFromAgentSession(tracked), updatedAt: hit.updatedAt } : providerSessionPickFromClaudeTranscript(
+        pick: tracked ? { ...providerSessionPickFromAgentSession(tracked), createdAt: hit.createdAt ?? 0, updatedAt: hit.updatedAt } : providerSessionPickFromClaudeTranscript(
           {
             sessionId: hit.sessionId,
             workspace: hit.workspace || config.workspace,
             title: hit.title || `Claude session ${hit.sessionId.slice(0, 8)}`,
-            createdAt: hit.updatedAt,
+            createdAt: hit.createdAt ?? 0,
             updatedAt: hit.updatedAt,
           },
           {
@@ -8225,10 +8228,10 @@ ${message}`,
       return;
     }
 
-    const agyEntries = antigravity.search(query).map(({ record, snippet }) => ({
-      pick: providerSessionPickFromAgentSession(record.laneKey === contextKey ? record : ensureAgentSessionRecord(contextKey, "antigravity", {
+    const agyEntries = antigravity.search(query).map(({ record, snippet, createdAt, updatedAt }) => ({
+      pick: { ...providerSessionPickFromAgentSession(record.laneKey === contextKey ? record : ensureAgentSessionRecord(contextKey, "antigravity", {
         workspace: record.workspace, displayName: record.displayName, providerSessionId: record.providerSessionId, metadata: record.metadata, select: false,
-      })), snippet,
+      })), createdAt, updatedAt }, snippet,
     }));
     const status = sessionSearch?.status();
     if (status && !status.ready) {
@@ -8264,8 +8267,8 @@ ${message}`,
     const selectedSessionId = agentSessions.getLane(contextKey)?.selectedSessionId;
     const totalMatches = result.totalMatches + agyEntries.length;
     const shownNote = totalMatches > entries.length
-      ? `showing ${entries.length} of ${totalMatches}, newest first`
-      : "newest first";
+      ? `showing ${entries.length} of ${totalMatches}, latest messages first`
+      : "latest messages first";
     const lines = [
       `Sessions matching "${query}" (${shownNote}):`,
       ...entries.flatMap((entry, index) => {
@@ -11950,7 +11953,7 @@ function providerSessionPickFromAgentSession(session: AgentSessionRecord): Provi
     provider: session.provider,
     title,
     workspace: session.workspace,
-    updatedAt: session.provider === "antigravity" && !session.lastSelectedAt && typeof session.metadata?.providerUpdatedAt === "number" ? session.metadata.providerUpdatedAt : session.updatedAt,
+    updatedAt: session.provider === "antigravity" && typeof session.metadata?.providerUpdatedAt === "number" ? session.metadata.providerUpdatedAt : session.updatedAt,
     createdAt: typeof session.metadata?.providerCreatedAt === "number" ? session.metadata.providerCreatedAt : session.createdAt,
     lastSelectedAt: session.lastSelectedAt,
     status: session.status,
@@ -12149,10 +12152,14 @@ function formatProviderSessionPickLine(index: number | "current", pick: Provider
   const title = trimLine(pick.title || "(untitled)", 82);
   const workspace = getWorkspaceShortName(pick.workspace);
   const timestamp = order === "created" ? pick.createdAt : order === "used" ? pick.lastSelectedAt ?? pick.updatedAt : pick.updatedAt;
-  const date = new Date(timestamp);
-  const calendar = date.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
-  const age = `${order === "created" ? "created " : ""}${calendar} (${formatRelativeTime(date)})`;
-  return `${index}. ${formatProviderDisplayName(pick.provider)}${selected}${running}${old}, ${age}, ${workspace}: ${title}`;
+  const calendar = (value: number): string => value > 0 && Number.isFinite(value)
+    ? new Date(value).toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })
+    : "unknown";
+  const age = timestamp > 0 && Number.isFinite(timestamp) ? ` (${formatRelativeTime(new Date(timestamp))})` : "";
+  const dates = order === "created" ? `started ${calendar(timestamp)}${age}`
+    : order === "used" ? `${pick.lastSelectedAt !== undefined ? "last selected" : pick.kind === "hermes-session" ? "started" : "last message"} ${calendar(timestamp)}${age}`
+      : `started ${calendar(pick.createdAt)}, last message ${calendar(pick.updatedAt)}${age}`;
+  return `${index}. ${formatProviderDisplayName(pick.provider)}${selected}${running}${old}, ${dates}, ${workspace}: ${title}`;
 }
 
 function formatProviderSessionSelectionMessage(session: AgentSessionRecord, listNumber?: number): string {

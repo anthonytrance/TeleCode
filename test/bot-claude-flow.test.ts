@@ -2544,6 +2544,7 @@ describe("Claude bot flow", () => {
       createSession: vi.fn(async () => ({ id: "agy-test", provider: "antigravity", workspace: tempDir,
         providerSessionId: "agy-native", displayName: "Test Antigravity", metadata: {} })),
       hasBackgroundTasks: () => false,
+      history: () => [],
       listNativeSessions: async () => [],
       dispose: vi.fn(async () => {}),
     } as unknown as NonNullable<Parameters<typeof createBot>[2]>["antigravityAdapter"];

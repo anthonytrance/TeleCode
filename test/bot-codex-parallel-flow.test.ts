@@ -507,6 +507,20 @@ describe("background Codex turns", () => {
     expect(restored.registry.get("123")?.getInfo().threadId).toBe("thread-2");
   });
 
+  it.each([false, true])("displays indexed start and message dates independently of tracked metadata, tracked=%s", async (tracked) => {
+    const { bot, sent } = createHarness();
+    await createThreeIdleSessions(bot, sent);
+    const id = tracked ? "thread-1" : "archived-london";
+    codexThreads.set(id, threadRecord(id, "London conversation", Date.now(), Date.now()));
+    searchState.hits.push({ ...searchHit(id, "London conversation"),
+      createdAt: Date.parse("2026-12-01T10:00:00Z"), updatedAt: Date.parse("2026-12-07T10:00:00Z") });
+    await bot.handleUpdate(textUpdate(20, "/find London"));
+    const line = sent.at(-1)!.split("\n").find(row => /^1\. Codex/.test(row))!;
+    expect(line).toContain("started 1 Dec 2026");
+    expect(line).toContain("last message 7 Dec 2026");
+    expect(line).not.toContain("8 Dec 2026");
+  });
+
   it("opens successive search results with /use and /switch, then /prev returns to normal ranks", async () => {
     const { bot, sent, registry } = createHarness();
     await createThreeIdleSessions(bot, sent);

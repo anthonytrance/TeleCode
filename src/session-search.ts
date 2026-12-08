@@ -14,6 +14,7 @@ export interface SessionSearchHit {
   filePath: string;
   workspace: string;
   title: string;
+  createdAt?: number;
   updatedAt: number;
   snippet: string;
 }
@@ -51,7 +52,7 @@ const MAX_SESSION_CHARS = 600_000;
  * re-read, so without this stamp a logic change would leave stale extractions
  * in the index forever.
  */
-const EXTRACTION_VERSION = "4";
+const EXTRACTION_VERSION = "5";
 
 /** Codex rollouts wrap non-conversational context in user messages that start with these tags. */
 const SKIPPED_MESSAGE_TAGS = /^<(?:user_instructions|environment_context|turn_context|permissions|recommended_plugins|user_shell|system)[\s>]/i;
@@ -125,6 +126,7 @@ export class SessionSearchIndex {
         session_id TEXT NOT NULL,
         workspace TEXT NOT NULL DEFAULT '',
         title TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL DEFAULT 0,
         mtime_ms REAL NOT NULL,
         size INTEGER NOT NULL
@@ -132,6 +134,10 @@ export class SessionSearchIndex {
       CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(content, path UNINDEXED);
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
+    const columns = db.prepare("PRAGMA table_info(files)").all() as Array<{ name: string }>;
+    if (!columns.some(column => column.name === "created_at")) {
+      db.exec("ALTER TABLE files ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
+    }
     const storedVersion = (db.prepare("SELECT value FROM meta WHERE key = 'extraction_version'").get() as
       | { value: string }
       | undefined)?.value;
@@ -186,7 +192,7 @@ export class SessionSearchIndex {
     try {
       const db = this.ensureDb();
       const rows = db.prepare(`
-        SELECT f.provider, f.session_id, f.path, f.workspace, f.title, f.updated_at,
+        SELECT f.provider, f.session_id, f.path, f.workspace, f.title, f.created_at, f.updated_at,
                snippet(docs, 0, '', '', ' ... ', 14) AS snip
         FROM docs
         JOIN files f ON f.path = docs.path
@@ -199,6 +205,7 @@ export class SessionSearchIndex {
         path: string;
         workspace: string;
         title: string;
+        created_at: number;
         updated_at: number;
         snip: string;
       }>;
@@ -214,6 +221,7 @@ export class SessionSearchIndex {
           filePath: row.path,
           workspace: row.workspace,
           title: row.title,
+          ...(row.created_at > 0 ? { createdAt: row.created_at } : {}),
           updatedAt: row.updated_at,
           snippet: normalizeWhitespace(row.snip),
         })),
@@ -335,15 +343,16 @@ export class SessionSearchIndex {
     const db = this.ensureDb();
     this.removeFile(entry.filePath);
     db.prepare(`
-      INSERT INTO files (path, provider, session_id, workspace, title, updated_at, mtime_ms, size)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO files (path, provider, session_id, workspace, title, created_at, updated_at, mtime_ms, size)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       entry.filePath,
       entry.provider,
       extracted.sessionId,
       extracted.workspace,
       extracted.title,
-      extracted.updatedAt ?? Math.round(entry.mtimeMs),
+      extracted.createdAt ?? 0,
+      extracted.updatedAt ?? 0,
       entry.mtimeMs,
       entry.size,
     );
@@ -359,6 +368,7 @@ interface ExtractedSession {
   workspace: string;
   title: string;
   content: string;
+  createdAt?: number;
   updatedAt?: number;
 }
 
@@ -368,6 +378,7 @@ function extractClaudeSession(raw: string, filePath: string): ExtractedSession {
   let workspace = "";
   let explicitTitle = "";
   let firstUserText = "";
+  let createdAt: number | undefined;
   let updatedAt: number | undefined;
 
   for (const line of raw.split(/\r?\n/)) {
@@ -383,6 +394,7 @@ function extractClaudeSession(raw: string, filePath: string): ExtractedSession {
     }
 
     if (entry.type === "user" || entry.type === "assistant") {
+      createdAt = earliestTimestamp(createdAt, entry.timestamp);
       updatedAt = latestTimestamp(updatedAt, entry.timestamp);
     }
 
@@ -431,6 +443,7 @@ function extractClaudeSession(raw: string, filePath: string): ExtractedSession {
     workspace,
     title: explicitTitle || deriveSessionTitle(firstUserText) || "",
     content: parts.join("\n"),
+    createdAt,
     updatedAt,
   };
 }
@@ -441,6 +454,7 @@ function extractCodexSession(raw: string, filePath: string): ExtractedSession {
   let sessionId = "";
   let workspace = "";
   let firstUserText = "";
+  let createdAt: number | undefined;
   let updatedAt: number | undefined;
 
   for (const line of raw.split(/\r?\n/)) {
@@ -461,6 +475,8 @@ function extractCodexSession(raw: string, filePath: string): ExtractedSession {
     }
 
     if (entry.type === "session_meta") {
+      createdAt = earliestTimestamp(createdAt, payload.timestamp);
+      createdAt = earliestTimestamp(createdAt, entry.timestamp);
       if (typeof payload.id === "string" && payload.id) {
         sessionId = payload.id;
       }
@@ -478,6 +494,7 @@ function extractCodexSession(raw: string, filePath: string): ExtractedSession {
       continue;
     }
 
+    createdAt = earliestTimestamp(createdAt, entry.timestamp);
     updatedAt = latestTimestamp(updatedAt, entry.timestamp);
 
     let text = extractContentText(payload.content);
@@ -503,6 +520,7 @@ function extractCodexSession(raw: string, filePath: string): ExtractedSession {
     workspace,
     title: deriveSessionTitle(firstUserText) || "",
     content: parts.join("\n"),
+    createdAt,
     updatedAt,
   };
 }
@@ -510,6 +528,11 @@ function extractCodexSession(raw: string, filePath: string): ExtractedSession {
 function latestTimestamp(previous: number | undefined, timestamp: unknown): number | undefined {
   const parsed = typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
   return Number.isFinite(parsed) ? Math.max(previous ?? parsed, parsed) : previous;
+}
+
+function earliestTimestamp(previous: number | undefined, timestamp: unknown): number | undefined {
+  const parsed = typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
+  return Number.isFinite(parsed) ? Math.min(previous ?? parsed, parsed) : previous;
 }
 
 /** Keep actual dialogue, excluding context injected alongside the request. */

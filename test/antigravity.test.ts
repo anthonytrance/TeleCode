@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AntigravityProviderAdapter, type AntigravityAdapterTiming } from "../src/providers/antigravity-adapter.js";
 import { AntigravityAcpClient, type AcpConnection, type AcpObject } from "../src/providers/antigravity-client.js";
@@ -339,6 +340,64 @@ async function botFixture(overrides: Partial<TeleCodeConfig> = {}, rejectReactio
 }
 
 describe("Antigravity TeleCode routing", () => {
+  it.each([123, 456])("keeps recorded search dates after startup repairs, imports and selection in chat %s", async (chatId) => {
+    let f = await botFixture({ enableClaudeProvider: true });
+    try {
+      await f.send("/agy");
+      await f.send("London social work");
+      await until(() => f.state().sessions[0].status === "completed");
+      await f.bot.disposeProviders();
+      const state = f.state(), record = state.sessions[0];
+      const createdAt = Date.parse("2026-12-01T10:00:00Z"), updatedAt = Date.parse("2026-12-01T11:00:00Z");
+      // Reproduce a startup metadata repair touching a conversation that last ran a week ago.
+      record.createdAt = createdAt;
+      record.updatedAt = Date.now(); record.lastSelectedAt = Date.now();
+      record.metadata = { ...record.metadata, providerCreatedAt: Date.now(), providerUpdatedAt: Date.now() };
+      writeFileSync(path.join(folder, ".telecode", "agent-sessions.json"), JSON.stringify(state));
+      const historyName = createHash("sha256").update(record.providerSessionId).digest("hex") + ".jsonl";
+      writeFileSync(path.join(folder, "transcripts", historyName), [
+        { role: "user", text: "London social work", at: createdAt },
+        { role: "assistant", text: "London social answer", at: updatedAt },
+      ].map(row => JSON.stringify(row)).join("\n"));
+      mockSearchIndex.search.mockReturnValue({ hits: [{ provider: "claude", sessionId: "london-claude", title: "London reel",
+        filePath: "london.jsonl", workspace: folder, createdAt: Date.parse("2026-12-05T10:00:00Z"),
+        updatedAt: Date.parse("2026-12-07T10:00:00Z"), snippet: "London reel answer" }], totalMatches: 1 });
+      f = await botFixture({ enableClaudeProvider: true });
+      const search = async () => {
+        await f.bot.handleUpdate({ update_id: 100, message: { ...message(100, "/find London"), chat: { id: chatId, type: "private" } } });
+        const reply = f.sent.at(-1)!.text;
+        expect(reply).toContain("latest messages first");
+        expect(reply).toContain("1. Claude");
+        const newerLine = reply.split("\n").find(line => /^1\. Claude/.test(line))!;
+        expect(newerLine).toContain("started 5 Dec 2026");
+        expect(newerLine).toContain("last message 7 Dec 2026");
+        const oldLine = reply.split("\n").find(line => /^2\. Antigravity/.test(line))!;
+        expect(oldLine).toContain("started 1 Dec 2026");
+        expect(oldLine).toContain("last message 1 Dec 2026");
+        expect(oldLine).not.toContain("8 Dec 2026");
+      };
+      await search();
+      await f.bot.handleUpdate({ update_id: 101, message: { ...message(101, "/use 2"), chat: { id: chatId, type: "private" } } });
+      await search();
+      await f.bot.disposeProviders();
+      f = await botFixture({ enableClaudeProvider: true });
+      await search();
+    } finally { await f.bot.disposeProviders(); }
+  });
+
+  it.each([true, false])("keeps native dates without inventing timestamps during discovery, native date available=%s", async (hasDate) => {
+    const f = await botFixture();
+    try {
+      await f.send("/agy");
+      clients[0].rows = [{ sessionId: "outside-london", cwd: folder, title: "London native conversation", ...(hasDate ? { updatedAt: "2026-12-01T11:00:00Z" } : {}) }];
+      await f.send("/sessions");
+      await f.send("/find London");
+      expect(f.sent.at(-1)?.text).toContain(`started unknown, last message ${hasDate ? "1 Dec 2026" : "unknown"}`);
+      await f.send("/find London");
+      expect(f.sent.at(-1)?.text).toContain(`started unknown, last message ${hasDate ? "1 Dec 2026" : "unknown"}`);
+    } finally { await f.bot.disposeProviders(); }
+  });
+
   it.each([false, true])("reports an incomplete index instead of misleading search results, Antigravity match=%s", async (hasAntigravityMatch) => {
     const f = await botFixture({ enableClaudeProvider: true });
     try {
