@@ -70,6 +70,17 @@ export class ClaudePromptQueue {
     return this.entries.find((entry) => entry.id === id);
   }
 
+  /** Replace the text of a still-queued entry. Returns false once it has been dispatched. */
+  updateText(id: string, text: string): boolean {
+    const entry = this.entries.find((candidate) => candidate.id === id);
+    if (!entry || !text) {
+      return false;
+    }
+    entry.text = text;
+    this.save();
+    return true;
+  }
+
   /** Pull one entry out by id, wherever it sits in the queue. */
   remove(id: string): ClaudePromptQueueEntry | undefined {
     const index = this.entries.findIndex((entry) => entry.id === id);

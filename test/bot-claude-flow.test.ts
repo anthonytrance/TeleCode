@@ -540,6 +540,40 @@ describe("Claude bot flow", () => {
     } finally { authorized = true; await bot.disposeProviders(); registry.disposeAll(); }
   });
 
+  it("batches WhatsApp files in send order even when their downloads finish out of order", async () => {
+    const { bot, registry } = await createTestBot(tempDir, { uploadBatchQuietMs: 50 });
+    const port: ChannelPort = {
+      kind: "whatsapp", account: "32470000001", chat: "32470000002@s.whatsapp.net", label: "WhatsApp", documentLimit: 2_000_000_000,
+      authorize: () => true, instructions: "CURRENT_CHANNEL_WHATSAPP",
+      sendText: async () => "WA-1",
+      sendDocument: async () => "WA-DOCUMENT",
+    };
+    try {
+      await bot.channels.dispatch(bot, port, "/provider claude");
+      // The WhatsApp service takes a slot per media message before downloading it.
+      const holds = [1, 2, 3].map(() => bot.channels.holdUpload(port)!);
+      const files = [1, 2, 3].map((index) => {
+        const file = path.join(tempDir, `wa-video${index}.mp4`);
+        writeFileSync(file, "bytes");
+        return file;
+      });
+      await bot.channels.dispatch(bot, port, "Please describe the attached file.", { filePaths: [files[2]!] }, undefined, holds[2]);
+      await bot.channels.dispatch(bot, port, "Please describe the attached file.", { filePaths: [files[0]!] }, undefined, holds[0]);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(mockClaude.rawPrompts.filter((text) => text.includes("wa-video"))).toEqual([]);
+      await bot.channels.dispatch(bot, port, "Please describe the attached file.", { filePaths: [files[1]!] }, undefined, holds[1]);
+      await waitFor(() => mockClaude.rawPrompts.some((text) => text.includes("wa-video")));
+
+      const prompts = mockClaude.rawPrompts.filter((text) => text.includes("wa-video"));
+      expect(prompts).toHaveLength(1);
+      const order = files.map((file) => prompts[0]!.indexOf(JSON.stringify(file)));
+      expect(order.every((position) => position >= 0)).toBe(true);
+      expect([...order].sort((a, b) => a - b)).toEqual(order);
+      expect(prompts[0]).toMatch(/^The user sent 3 files without a message\./u);
+      expect(prompts[0]).not.toContain("Please describe the attached file.");
+    } finally { await bot.disposeProviders(); registry.disposeAll(); }
+  });
+
   it("limits a WhatsApp guest to the agents in their grant, in their own folder", async () => {
     let count = 0;
     const created: Array<{ workspace: string; profile?: string }> = [];
@@ -614,7 +648,7 @@ describe("Claude bot flow", () => {
       await bot.channels.dispatch(bot, port, "/sessions");
       const list = output.at(-1)!;
       expect(list).toContain("Recent provider sessions");
-      const lines = list.split("\n").filter((line) => /^\d+\./.test(line));
+      const lines = list.split("\n").filter((line) => /^(?:\d+|current)\./.test(line));
       expect(lines.length).toBe(3);
       expect(lines.every((line) => /Hermes|Claude/i.test(line))).toBe(true);
       expect(list).not.toContain("native-default");
@@ -1629,7 +1663,7 @@ describe("Claude bot flow", () => {
     const list = sent.map((entry) => entry.text).find((text) => text?.includes("Recent provider sessions"));
     expect(list).toBeDefined();
     expect(list).toContain("Claude");
-    expect(list).toContain("Selected: #1, Claude");
+    expect(list).toContain("Selected: current, Claude");
     expect(list).toContain("Weather app with detailed local observations");
     expect(list?.match(/Weather app with detailed local observations/gu)).toHaveLength(1);
     expect(list).toContain("Subagent child threads are omitted here");
@@ -1709,9 +1743,9 @@ describe("Claude bot flow", () => {
     await bot.handleUpdate(textUpdate(1, "/claude hello"));
     await waitFor(() => mockClaude.prompts.includes("hello"));
     await bot.handleUpdate(textUpdate(2, "/sessions"));
-    await bot.handleUpdate(textUpdate(3, "/switch 1"));
+    await bot.handleUpdate(textUpdate(3, "/switch current"));
 
-    const selection = sent.map((entry) => entry.text).find((text) => text?.includes("Selected #1"));
+    const selection = sent.map((entry) => entry.text).find((text) => text?.includes("Selected Claude."));
     expect(selection).toBeDefined();
   });
 
@@ -1777,8 +1811,8 @@ describe("Claude bot flow", () => {
     const list = sent.map((entry) => entry.text).find((text) => text?.includes("Recent provider sessions"));
     expect(list).toBeDefined();
 
-    await bot.handleUpdate(textUpdate(3, "/resume 1"));
-    const selection = sent.map((entry) => entry.text).find((text) => text?.includes("Selected #1"));
+    await bot.handleUpdate(textUpdate(3, "/resume current"));
+    const selection = sent.map((entry) => entry.text).find((text) => text?.includes("Selected Claude."));
     expect(selection).toBeDefined();
   });
 
@@ -1911,6 +1945,75 @@ describe("Claude bot flow", () => {
         },
       });
       await waitFor(() => mockClaude.prompts.some((prompt) => prompt.startsWith("The user sent a file without a message.")));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("hands a burst of files to Claude as one prompt, with the message that followed", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("video bytes")));
+    try {
+      const { bot } = await createTestBot(tempDir, { uploadBatchQuietMs: 1000 });
+      await bot.handleUpdate(textUpdate(1, "/claude"));
+      for (const [index, name] of ["clip1.mp4", "clip2.mp4", "clip3.mp4"].entries()) {
+        await bot.handleUpdate({
+          update_id: 10 + index,
+          message: {
+            ...textMessage(10 + index, ""),
+            text: undefined,
+            document: { file_id: `vid${index}`, file_unique_id: `vid${index}`, file_name: name, mime_type: "video/mp4", file_size: 11 },
+          },
+        });
+      }
+      // Still inside the quiet window: nothing has gone to Claude yet.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(mockClaude.prompts.filter((prompt) => prompt.includes("clip"))).toEqual([]);
+      // The message ends the wait, it does not sit out the rest of the quiet window.
+      const before = Date.now();
+      await bot.handleUpdate(textUpdate(20, "cut these into one reel"));
+      await waitFor(() => mockClaude.prompts.some((prompt) => prompt.includes("clip3.mp4")));
+
+      const prompts = mockClaude.prompts.filter((prompt) => prompt.includes("clip"));
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toMatch(/^cut these into one reel\n\n\[The user sent 3 files via Telegram in one go, in this order:/u);
+      expect(prompts[0]!.indexOf("clip1.mp4")).toBeLessThan(prompts[0]!.indexOf("clip2.mp4"));
+      expect(prompts[0]!.indexOf("clip2.mp4")).toBeLessThan(prompts[0]!.indexOf("clip3.mp4"));
+      expect(mockClaude.prompts).not.toContain("cut these into one reel");
+      expect(Date.now() - before).toBeLessThan(900);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("queues files that arrive while Claude is busy as one follow-up, not one per file", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("video bytes")));
+    try {
+      const { bot, sent } = await createTestBot(tempDir, { uploadBatchQuietMs: 50 });
+      mockClaude.blockNextPrompt();
+      await bot.handleUpdate(textUpdate(1, "/claude"));
+      await bot.handleUpdate(textUpdate(2, "long task"));
+      await waitFor(() => mockClaude.prompts.includes("long task"));
+
+      const sendVideo = async (index: number) => bot.handleUpdate({
+        update_id: 10 + index,
+        message: {
+          ...textMessage(10 + index, ""),
+          text: undefined,
+          document: { file_id: `late${index}`, file_unique_id: `late${index}`, file_name: `late${index}.mp4`, mime_type: "video/mp4", file_size: 11 },
+        },
+      });
+      await sendVideo(1);
+      // The first batch is queued, the straggler after the quiet window joins it.
+      await waitFor(() => sent.some((entry) => (entry.text ?? "").includes("queued this Claude message")));
+      await sendVideo(2);
+      await waitFor(() => sent.some((entry) => (entry.text ?? "").includes("added this file to the queued upload")));
+
+      mockClaude.releaseBlockedPrompt();
+      await waitFor(() => mockClaude.prompts.some((prompt) => prompt.includes("late2.mp4")));
+      const followUps = mockClaude.prompts.filter((prompt) => prompt.includes("late"));
+      expect(followUps).toHaveLength(1);
+      expect(followUps[0]).toContain("late1.mp4");
+      expect(followUps[0]).toContain("More from the same upload");
     } finally {
       vi.unstubAllGlobals();
     }
@@ -2435,6 +2538,56 @@ describe("Claude bot flow", () => {
     expect(sent.slice(before).some((entry) => entry.text?.includes("SHOULD NOT APPEAR"))).toBe(false);
   });
 
+  it.each([false, true])("keeps a resumed background park registered through follow-ups and live steering, expired=%s", async (expired) => {
+    const antigravityAdapter = {
+      capabilities: {},
+      createSession: vi.fn(async () => ({ id: "agy-test", provider: "antigravity", workspace: tempDir,
+        providerSessionId: "agy-native", displayName: "Test Antigravity", metadata: {} })),
+      hasBackgroundTasks: () => false,
+      listNativeSessions: async () => [],
+      dispose: vi.fn(async () => {}),
+    } as unknown as NonNullable<Parameters<typeof createBot>[2]>["antigravityAdapter"];
+    const { bot, sent, registry } = await createTestBot(tempDir, { enableAntigravityProvider: true }, undefined, { antigravityAdapter });
+    try {
+      mockClaude.blockNextPrompt();
+      await bot.handleUpdate(textUpdate(1, "/claude original video work"));
+      await waitFor(() => mockClaude.prompts.includes("original video work"));
+      let sessionId = mockClaude.promptSessionIds.at(-1)!;
+      await bot.handleUpdate(textUpdate(2, "/provider antigravity"));
+      mockClaude.setParked(sessionId, true);
+      mockClaude.releaseBlockedPrompt();
+      await waitFor(() => sent.some((entry) => entry.text?.includes("mock reply to original video work")));
+      expect(sent.some((entry) => /^Background Claude/u.test(entry.text ?? ""))).toBe(true);
+      await waitForAgentSessionsIdle(tempDir);
+      if (expired) {
+        mockClaude.setParked(sessionId, false);
+        mockClaude.emitParkState(sessionId, false);
+        await waitFor(() => mockClaude.dispose.mock.calls.some((call) => call[0] === sessionId));
+      }
+      await bot.handleUpdate(textUpdate(3, "/use provider-session-1"));
+      mockClaude.blockNextPrompt();
+      await bot.handleUpdate(textUpdate(4, "resume video work"));
+      await waitFor(() => mockClaude.prompts.includes("resume video work"));
+      sessionId = mockClaude.promptSessionIds.at(-1)!;
+      // The old drain ends when sendPrompt takes over its query.
+      mockClaude.setParked(sessionId, false);
+      mockClaude.emitParkState(sessionId, false);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(mockClaude.dispose).not.toHaveBeenCalledWith(sessionId);
+      await bot.handleUpdate(textUpdate(5, "/steer keep the original audio"));
+      expect(mockClaude.steers).toContain("keep the original audio");
+      mockClaude.releaseBlockedPrompt();
+      await waitFor(() => sent.some((entry) => entry.text === "mock reply to resume video work"));
+      await waitForAgentSessionsIdle(tempDir);
+      await bot.handleUpdate(textUpdate(6, "another follow-up"));
+      await waitFor(() => sent.some((entry) => entry.text === "mock reply to another follow-up"));
+      expect(mockClaude.promptSessionIds.at(-1)).toBe(sessionId);
+    } finally {
+      mockClaude.releaseBlockedPrompt();
+      await bot.disposeProviders(); registry.disposeAll();
+    }
+  });
+
   describe("background Claude turns", () => {
     // Two conversations: the original, then a fork that is selected and runs a
     // long turn. Returns the list numbers of both once the fork is working.
@@ -2457,12 +2610,11 @@ describe("Claude bot flow", () => {
       const originalNumber = lines.find((line) =>
         /^\d+\. Claude/u.test(line) && !line.includes(", selected") && !line.includes(", old"),
       )?.match(/^(\d+)\./u)?.[1];
-      const forkLine = lines.find((line) => /^\d+\. Claude, selected/u.test(line)) ?? "";
-      const forkNumber = forkLine.match(/^(\d+)\./u)?.[1];
+      const forkLine = lines.find((line) => /^current\. Claude, selected/u.test(line)) ?? "";
       expect(originalNumber).toBeDefined();
-      expect(forkNumber).toBeDefined();
+      expect(forkLine).toContain("current.");
       expect(forkLine).toContain(", running");
-      return { originalNumber: originalNumber!, forkNumber: forkNumber!, forkSessionId };
+      return { originalNumber: originalNumber!, forkSessionId };
     };
 
     it("keeps a rename made during a turn on its background answer", async () => {
@@ -2573,11 +2725,12 @@ describe("Claude bot flow", () => {
   });
 });
 
-async function createTestBot(workspace: string, overrides: Partial<TeleCodeConfig> = {}, hermesRuntime?: HermesRuntime) {
+async function createTestBot(workspace: string, overrides: Partial<TeleCodeConfig> = {}, hermesRuntime?: HermesRuntime,
+  options: Parameters<typeof createBot>[2] = {}) {
   const config = { ...createConfig(workspace), ...overrides };
   const registry = new SessionRegistry(config);
   if (hermesRuntime && !hermesRuntime.external) hermesRuntime.external = () => undefined;
-  const bot = createBot(config, registry, { hermesRuntime });
+  const bot = createBot(config, registry, { hermesRuntime, ...options });
   const sent: Array<{ method: string; text?: string }> = [];
   let messageId = 1;
 

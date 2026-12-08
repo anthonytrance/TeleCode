@@ -25,6 +25,8 @@ interface Hooks {
   edit?(ctx: Context, id: number, text: string): Promise<unknown>;
   progressReply?(ctx: Context, text: string): Promise<unknown>;
   prompt(ctx: Context, text: string): AgentPromptInput;
+  /** Puts a plain message into an open upload batch. True when the batch took it. */
+  batch?(ctx: Context, text: string): boolean;
   artifacts(ctx: Context, folder: string): Promise<void>;
   buffer(sessionId: string, text: string): void;
   reaction?(ctx: Context, state: "working" | "done" | "failed"): Promise<void>;
@@ -409,7 +411,7 @@ export class AntigravityController {
     }
     if (!name) {
       if (/^(?:s|d)$/i.test(text.trim()) && this.queued.get(record.id)?.length) await this.queueAction(ctx, record, text.trim().toLowerCase() === "s");
-      else await this.submit(ctx, this.hooks.prompt(ctx, text));
+      else if (!this.hooks.batch?.(ctx, text)) await this.submit(ctx, this.hooks.prompt(ctx, text));
       return true;
     }
     if (name === "stop" || name === "abort") {

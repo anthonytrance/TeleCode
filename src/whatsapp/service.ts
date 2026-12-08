@@ -87,6 +87,12 @@ export class WhatsAppService {
   }
 
   private async dispatchCore(message: WhatsAppMessage): Promise<void> {
+    // Taken before the first await, so files sent in a row keep their order and the
+    // batch waits for every download. Voice notes and plain text only join a batch
+    // that is already open, they never start one.
+    const uploadHold = message.mediaType && Date.now() - message.timestamp <= 10 * 60_000
+      ? this.agent.holdUpload?.(message.ownerChat!, { onlyIfOpen: message.mediaType === "audio" })
+      : this.agent.holdUpload?.(message.ownerChat!, { onlyIfOpen: true });
     try {
       if (Date.now() - message.timestamp > 10 * 60_000) { this.store.mark(message, "expired"); return; }
       const generation = this.abortGeneration.get(message.ownerChat!) ?? 0;
@@ -104,12 +110,15 @@ export class WhatsAppService {
       }
       if (this.stopping || generation !== (this.abortGeneration.get(message.ownerChat!) ?? 0)) throw new Error("Input preparation was aborted.");
       if (!message.guest && this.isDraftApproval(message.ownerChat!, text) && !attachments) await this.handleImmediate({ ...message, body: text });
-      else await this.agent.run(message.ownerChat!, text, async (reply) => this.reply(message, "core-error", reply), attachments, this.store.eventKey(message));
+      else await this.agent.run(message.ownerChat!, text, async (reply) => this.reply(message, "core-error", reply), attachments, this.store.eventKey(message), uploadHold);
       this.store.mark(message, "completed");
     } catch (error) {
       this.store.mark(message, "failed", "TeleCode dispatch failed; no automatic replay.");
       console.error("WhatsApp core dispatch failed:", error instanceof Error ? error.message : "unknown error");
       await this.reply(message, "core-failed", "TeleCode could not process this message. It was not retried automatically.").catch(() => {});
+    } finally {
+      // No-op once the bot placed the message in its slot.
+      uploadHold?.release();
     }
   }
 

@@ -656,6 +656,10 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
             // A stale park ending after a newer one replaced it: not a state change.
             return;
           }
+          // A drain handing its query to sendPrompt is transferring ownership,
+          // not closing the runtime. Reporting a park end here can trigger the
+          // bridge's background cleanup in the middle of the adopting turn.
+          if (!isParked && query.handoverRequested && runtime.busy) return;
           this.parkStateHandler?.(runtime.descriptor.id, isParked);
         },
         onProviderSessionId: (providerSessionId) => {

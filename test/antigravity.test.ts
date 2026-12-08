@@ -11,11 +11,18 @@ import { stripOutputFilesInstruction } from "../src/attachments.js";
 import { createCodexSession } from "../src/codex-backend.js";
 import { ClaudeProviderAdapter } from "../src/providers/claude-adapter.js";
 import type { HermesRuntime } from "../src/providers/hermes-runtime.js";
+import type { SessionSearchHit } from "../src/session-search.js";
+
+const mockSearchIndex = vi.hoisted(() => ({
+  status: vi.fn(() => ({ ready: true, refreshing: false, indexedFiles: 0, pendingFiles: 0 })),
+  refresh: vi.fn(async () => {}),
+  search: vi.fn(() => ({ hits: [] as SessionSearchHit[], totalMatches: 0 })),
+}));
 
 vi.mock("../src/codex-backend.js", () => ({ createCodexSession: vi.fn(() => { throw new Error("Wrong-provider Codex invocation"); }) }));
 vi.mock("../src/startup-safety.js", () => ({ findRunningClaudeTelegramPluginProcesses: vi.fn(async () => []) }));
 vi.mock("../src/codex-state.js", async importOriginal => ({ ...await importOriginal<object>(), listThreads: () => [], listSpawnedThreadIds: () => [], getThread: () => undefined }));
-vi.mock("../src/session-search.js", () => ({ createSessionSearchIndex: () => ({ status: () => ({ ready: true }), refresh: async () => {}, search: () => ({ hits: [], totalMatches: 0 }) }) }));
+vi.mock("../src/session-search.js", () => ({ createSessionSearchIndex: () => mockSearchIndex }));
 vi.mock("../src/voice.js", () => ({ getAvailableBackends: () => ["test"], transcribeAudio: async () => ({ text: "voice canary", backend: "test", language: "en" }) }));
 import { createBot } from "../src/bot.js";
 
@@ -91,6 +98,9 @@ let clients: FakeAcp[];
 let adapter: AntigravityProviderAdapter;
 let nextSetup: ((client: FakeAcp) => void) | undefined;
 beforeEach(() => {
+  mockSearchIndex.status.mockReset().mockReturnValue({ ready: true, refreshing: false, indexedFiles: 0, pendingFiles: 0 });
+  mockSearchIndex.refresh.mockClear();
+  mockSearchIndex.search.mockReset().mockReturnValue({ hits: [], totalMatches: 0 });
   folder = mkdtempSync(path.join(tmpdir(), "telecode-agy-test-")); clients = []; nextSetup = undefined;
   adapter = new AntigravityProviderAdapter(path.join(folder, "transcripts"), () => {
     const client = new FakeAcp(); client.id = `native-${clients.length + 1}`; clients.push(client); nextSetup?.(client); nextSetup = undefined; return client;
@@ -329,6 +339,31 @@ async function botFixture(overrides: Partial<TeleCodeConfig> = {}, rejectReactio
 }
 
 describe("Antigravity TeleCode routing", () => {
+  it.each([false, true])("reports an incomplete index instead of misleading search results, Antigravity match=%s", async (hasAntigravityMatch) => {
+    const f = await botFixture({ enableClaudeProvider: true });
+    try {
+      if (hasAntigravityMatch) {
+        await f.send("/agy");
+        await f.send("London Antigravity work");
+        await until(() => f.sent.some(item => item.text.includes("reply: London Antigravity work")));
+      }
+      mockSearchIndex.status.mockReturnValue({ ready: false, refreshing: true, indexedFiles: 200, pendingFiles: 828 });
+      await f.send("/find London");
+      expect(f.sent.at(-1)?.text).toContain("still rebuilding Claude and Codex");
+      expect(f.sent.at(-1)?.text).toContain("200 sessions indexed, 828 still to go");
+      expect(f.sent.at(-1)?.text).not.toContain('Sessions matching');
+      expect(mockSearchIndex.search).not.toHaveBeenCalled();
+      expect(mockSearchIndex.refresh).toHaveBeenCalled();
+
+      mockSearchIndex.status.mockReturnValue({ ready: true, refreshing: false, indexedFiles: 1028, pendingFiles: 0 });
+      mockSearchIndex.search.mockReturnValue({ hits: [{ provider: "claude", sessionId: "london-claude", title: "London promo video audio sync",
+        filePath: "london.jsonl", workspace: folder, updatedAt: Date.now(), snippet: "The London video is done" }], totalMatches: 1 });
+      await f.send("/find London");
+      expect(f.sent.at(-1)?.text).toContain("London promo video audio sync");
+      expect(f.sent.at(-1)?.text).toContain("Claude");
+      if (hasAntigravityMatch) expect(f.sent.at(-1)?.text).toContain("Antigravity");
+    } finally { await f.bot.disposeProviders(); }
+  });
   it.each([
     ["/claude", true], ["/provider claude", true], ["/claude@TeleCodeBot", true],
     ["/claude", false], ["/provider claude", false],
@@ -830,6 +865,25 @@ describe("Antigravity TeleCode routing", () => {
         { messageId, emojis: ["👀"] }, { messageId, emojis: ["👍"] },
       ]);
     } finally { await f.bot.disposeProviders(); }
+  });
+  it("hands a burst of files to Antigravity as one prompt, with the message that followed", async () => {
+    const f = await botFixture({ uploadBatchQuietMs: 1000 }); vi.stubGlobal("fetch", vi.fn(async () => new Response(Buffer.from("video"))));
+    try {
+      await f.send("/agy");
+      for (const index of [1, 2, 3]) {
+        await f.bot.handleUpdate({ update_id: 60 + index, message: { ...message(60 + index, ""), text: undefined, document: { file_id: `clip${index}`, file_unique_id: `clip${index}`, file_name: `clip${index}.mp4`, mime_type: "video/mp4" } } });
+      }
+      expect(clients[0]?.calls.some(call => call.method === "session/prompt") ?? false).toBe(false);
+      await f.send("make a reel from these");
+      // The message closes the batch at once, without waiting out the quiet period.
+      await until(() => clients[0].calls.some(call => call.method === "session/prompt"));
+      const prompts = clients[0].calls.filter(call => call.method === "session/prompt");
+      expect(prompts).toHaveLength(1);
+      const text = prompts[0].params.prompt.map((block: any) => block.text ?? "").join("\n");
+      expect(text).toContain("make a reel from these");
+      expect(text.indexOf("clip1.mp4")).toBeLessThan(text.indexOf("clip2.mp4"));
+      expect(text.indexOf("clip2.mp4")).toBeLessThan(text.indexOf("clip3.mp4"));
+    } finally { vi.unstubAllGlobals(); await f.bot.disposeProviders(); }
   });
   it("blocks stale Codex menus and leaves unsupported commands out of prompts", async () => {
     const f = await botFixture();

@@ -435,14 +435,30 @@ describe("background Codex turns", () => {
   it("uses live recent-use ranks for /use and /switch without a list or after an old list", async () => {
     const { bot, sent, registry } = createHarness();
     await createThreeIdleSessions(bot, sent);
-    await bot.handleUpdate(textUpdate(20, "/use 3"));
+    await bot.handleUpdate(textUpdate(20, "/use 2"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-1");
     await bot.handleUpdate(textUpdate(21, "/sessions"));
     expect(sent.at(-1)).toContain("Order: recently used");
-    await bot.handleUpdate(textUpdate(22, "/use 3"));
+    await bot.handleUpdate(textUpdate(22, "/use 2"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-2");
-    await bot.handleUpdate(textUpdate(23, "/switch 2"));
+    await bot.handleUpdate(textUpdate(23, "/switch 1"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-1");
+  });
+
+  it("keeps current unnumbered and toggles the last two sessions with plain use 1", async () => {
+    const { bot, sent, registry } = createHarness();
+    await createThreeIdleSessions(bot, sent);
+    await bot.handleUpdate(textUpdate(20, "/sessions"));
+    const list = sent.at(-1)!;
+    expect(list).toContain("current. Codex, selected");
+    expect(list.split("\n").filter((line) => /^\d+\./.test(line))).toHaveLength(2);
+    await bot.handleUpdate(textUpdate(21, "use current"));
+    expect(registry.get("123")?.getInfo().threadId).toBe("thread-3");
+    await bot.handleUpdate(textUpdate(22, "use 1"));
+    expect(registry.get("123")?.getInfo().threadId).toBe("thread-2");
+    await bot.handleUpdate(textUpdate(23, "use 1"));
+    expect(registry.get("123")?.getInfo().threadId).toBe("thread-3");
+    expect(runtimes.flatMap((runtime) => runtime.prompts)).toHaveLength(3);
   });
 
   it("uses canonical creation dates and navigates older and newer without reshuffling", async () => {
@@ -463,9 +479,9 @@ describe("background Codex turns", () => {
     await bot.handleUpdate(textUpdate(25, "/sessions"));
     const lines = sent.at(-1)!.split("\n");
     expect(lines.find((line) => line.startsWith("1."))).toContain("Newest");
-    expect(lines.find((line) => line.startsWith("2."))).toContain("selected");
-    expect(lines.find((line) => line.startsWith("3."))).toContain("Oldest");
-    await bot.handleUpdate(textUpdate(26, "/switch 3"));
+    expect(lines.find((line) => line.startsWith("current."))).toContain("selected");
+    expect(lines.find((line) => line.startsWith("2."))).toContain("Oldest");
+    await bot.handleUpdate(textUpdate(26, "/switch 2"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-1");
     await bot.handleUpdate(textUpdate(27, "/sessionorder used"));
     await bot.handleUpdate(textUpdate(28, "/prev"));
@@ -479,7 +495,7 @@ describe("background Codex turns", () => {
     codexThreads.set("thread-2", threadRecord("thread-2", "Middle", 2000));
     codexThreads.set("thread-3", threadRecord("thread-3", "Newest", 3000));
     await first.bot.handleUpdate(textUpdate(20, "/sessionorder created"));
-    await first.bot.handleUpdate(textUpdate(21, "/use 2"));
+    await first.bot.handleUpdate(textUpdate(21, "/use 1"));
     await first.bot.disposeProviders();
     const restored = createHarness();
     await restored.bot.handleUpdate(textUpdate(22, "/sessionorder"));
@@ -502,7 +518,7 @@ describe("background Codex turns", () => {
     expect(registry.get("123")?.getInfo().threadId).toBe("receipt-B");
     await bot.handleUpdate(textUpdate(23, "/prev"));
     expect(registry.get("123")?.getInfo().threadId).toBe("receipt-A");
-    await bot.handleUpdate(textUpdate(24, "/use 2"));
+    await bot.handleUpdate(textUpdate(24, "/use 1"));
     expect(registry.get("123")?.getInfo().threadId).toBe("receipt-B");
   });
 
@@ -515,7 +531,7 @@ describe("background Codex turns", () => {
     await bot.handleUpdate(textUpdate(22, "quick four"));
     await waitFor(() => sent.includes("FINAL quick four"));
     await new Promise((resolve) => setTimeout(resolve, 150));
-    await bot.handleUpdate(textUpdate(23, "/use 2"));
+    await bot.handleUpdate(textUpdate(23, "/use 1"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-3");
   });
 
@@ -538,17 +554,17 @@ describe("background Codex turns", () => {
     await bot.handleUpdate(textUpdate(21, "/use 1"));
     await bot.handleUpdate(textUpdate(22, "/use previous"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-3");
-    await bot.handleUpdate(textUpdate(23, "/use 3"));
+    await bot.handleUpdate(textUpdate(23, "/use 2"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-2");
   });
 
-  it.each(["/sessions", "/sessionorder used", "/codex"])("clears search numbering after %s", async (command) => {
+  it.each(["/sessions", "/sessionorder used", "/codex", "/use current", "use current"])("clears search numbering after %s", async (command) => {
     const { bot, sent, registry } = createHarness();
     await createThreeIdleSessions(bot, sent);
     searchState.hits.push(searchHit("receipt-A", "Receipt A"), searchHit("receipt-B", "Receipt B"));
     await bot.handleUpdate(textUpdate(20, "/find kwitantie"));
     await bot.handleUpdate(textUpdate(21, command));
-    await bot.handleUpdate(textUpdate(22, "/switch 2"));
+    await bot.handleUpdate(textUpdate(22, "/switch 1"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-2");
   });
 
@@ -558,7 +574,7 @@ describe("background Codex turns", () => {
 
     await bot.handleUpdate(textUpdate(10, "/use previous"));
     await waitFor(() => sent.some((text) => text.includes("keeps running")));
-    expect(sent.find((text) => text.includes("keeps running"))).toMatch(/^Background Codex, session 2 /);
+    expect(sent.find((text) => text.includes("keeps running"))).toMatch(/^Background Codex, session 1 /);
     expect(runtimes).toHaveLength(2);
     expect(runtimes[1].threadId).toBe("thread-1");
 

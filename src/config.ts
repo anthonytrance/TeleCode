@@ -26,6 +26,8 @@ export interface TeleCodeConfig {
   telegramAllowedUserIdSet: Set<number>;
   workspace: string;
   maxFileSize: number;
+  /** Quiet period after the last file of a burst before the batch goes to the agent. */
+  uploadBatchQuietMs?: number;
   codexApiKey?: string;
   codexModel?: string;
   codexBackend: CodexBackend;
@@ -82,6 +84,7 @@ export function loadConfig(): TeleCodeConfig {
   const telegramAllowedUserIds = parseAllowedUserIds(requireEnv("TELEGRAM_ALLOWED_USER_IDS"));
   const workspace = resolveWorkspace();
   const maxFileSize = parseMaxFileSize(optionalString(process.env.MAX_FILE_SIZE));
+  const uploadBatchQuietMs = parseUploadBatchQuietMs(optionalString(process.env.UPLOAD_BATCH_QUIET_MS));
   const codexApiKey = optionalString(process.env.CODEX_API_KEY);
   const codexModel = optionalString(process.env.CODEX_MODEL);
   const codexBackend = parseCodexBackend(optionalString(process.env.CODEX_BACKEND));
@@ -185,6 +188,7 @@ export function loadConfig(): TeleCodeConfig {
     telegramAllowedUserIdSet: new Set(telegramAllowedUserIds),
     workspace,
     maxFileSize,
+    uploadBatchQuietMs,
     codexApiKey,
     codexModel,
     codexBackend,
@@ -337,6 +341,20 @@ function parseBooleanEnv(raw: string | undefined, defaultValue: boolean): boolea
 
   console.warn(`Invalid boolean env value: "${raw}". Falling back to ${defaultValue}.`);
   return defaultValue;
+}
+
+export const DEFAULT_UPLOAD_BATCH_QUIET_MS = 4000;
+
+function parseUploadBatchQuietMs(raw: string | undefined): number {
+  if (raw === undefined) {
+    return DEFAULT_UPLOAD_BATCH_QUIET_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    console.warn(`Invalid UPLOAD_BATCH_QUIET_MS value: "${raw}". Falling back to ${DEFAULT_UPLOAD_BATCH_QUIET_MS} ms.`);
+    return DEFAULT_UPLOAD_BATCH_QUIET_MS;
+  }
+  return parsed;
 }
 
 function parseMaxFileSize(raw: string | undefined): number {

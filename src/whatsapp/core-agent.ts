@@ -2,7 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdirSync, writeFileSync } from "node:fs";
 import type { TeleCodeBot } from "../bot.js";
-import type { ChannelPort } from "../channel-router.js";
+import type { ChannelPort, ChannelUploadHold } from "../channel-router.js";
 import type { SessionRegistry } from "../session-registry.js";
 import type { WhatsAppAgent } from "./agent.js";
 import { readWhatsAppConfig, whatsappDirectory, type WhatsAppConfig } from "./config.js";
@@ -91,10 +91,14 @@ export class WhatsAppCoreAgent implements WhatsAppAgent {
     Object.assign(this.config, change);
   }
 
-  async run(chat: string, text: string, _emit: (text: string) => Promise<void>, attachments?: { imagePaths?: string[]; filePaths?: string[] }, requestId?: string): Promise<void> {
+  async run(chat: string, text: string, _emit: (text: string) => Promise<void>, attachments?: { imagePaths?: string[]; filePaths?: string[] }, requestId?: string, uploadHold?: ChannelUploadHold): Promise<void> {
     const port = this.ports.get(chat);
     if (!port) throw new Error("This WhatsApp principal has no TeleCode grant.");
-    await this.bot.channels.dispatch(this.bot, port, text, attachments, requestId?.startsWith(chat + ":") ? requestId.slice(chat.length + 1) : undefined);
+    await this.bot.channels.dispatch(this.bot, port, text, attachments, requestId?.startsWith(chat + ":") ? requestId.slice(chat.length + 1) : undefined, uploadHold);
+  }
+  holdUpload(chat: string, options: { onlyIfOpen?: boolean } = {}): ChannelUploadHold | undefined {
+    const port = this.ports.get(chat);
+    return port ? this.bot.channels.holdUpload(port, options) : undefined;
   }
   async abort(chat: string): Promise<void> { await this.run(chat, "/abort", async () => {}); }
   async reset(): Promise<string> { throw new Error("Session commands are dispatched by the common TeleCode core."); }

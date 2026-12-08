@@ -98,6 +98,7 @@ describe("loadConfig", () => {
       telegramAllowedUserIdSet: new Set([123, 456]),
       workspace: process.cwd(),
       maxFileSize: 20 * 1024 * 1024,
+      uploadBatchQuietMs: 4000,
       codexApiKey: "secret-key",
       codexModel: "o3",
       codexBackend: "app-server",

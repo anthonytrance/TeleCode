@@ -104,6 +104,37 @@ describe("session search index", () => {
     expect(index!.search("allowance mortgage").totalMatches).toBe(0);
   });
 
+  it("orders matches by conversation timestamps despite reversed file modification times", async () => {
+    const old = path.join(claudeDir(), "C--ws", "old.jsonl");
+    const recent = path.join(codexDir(), "2026", "07", "recent.jsonl");
+    writeFileSync(old, JSON.stringify({ type: "user", timestamp: "2025-01-01T10:00:00Z", message: { content: "marimba old session" } }));
+    writeFileSync(recent, codexMessageLine("user", "marimba recent session"));
+    const future = new Date(Date.now() + 100000);
+    utimesSync(old, future, future);
+    await index!.refresh();
+    const hits = index!.search("marimba").hits;
+    expect(hits.map((hit) => hit.sessionId)).toEqual(["recent", "old"]);
+    expect(hits[0]!.updatedAt).toBe(Date.parse("2026-07-01T10:00:00Z"));
+  });
+
+  it.each(["claude", "codex"])("excludes injected context and generated titles from %s matches", async (provider) => {
+    const request = "Actual request about marimbas\n\n<system-reminder>Remember the housing market</system-reminder>\n\nTeleCode channel context:\nOwner works with saxophones";
+    const blocks = [
+      { type: "text", text: "<memory>Secret narwhal background context</memory>" },
+      { type: "text", text: request },
+    ];
+    const line = provider === "claude"
+      ? JSON.stringify({ type: "user", message: { content: blocks } })
+      : JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: blocks } });
+    const file = provider === "claude" ? path.join(claudeDir(), "C--ws", "context.jsonl") : path.join(codexDir(), "2026", "07", "context.jsonl");
+    writeFileSync(file, [JSON.stringify({ type: "ai-title", aiTitle: "Generated platypus title" }), line].join("\n"));
+    await index!.refresh();
+    expect(index!.search("marimbas").totalMatches).toBe(1);
+    for (const word of ["housing", "saxophones", "narwhal", "platypus"]) {
+      expect(index!.search(word).totalMatches).toBe(0);
+    }
+  });
+
   it("matches word prefixes so inflections are found", async () => {
     writeFileSync(
       path.join(claudeDir(), "C--ws", "bbbb1111-2222-3333-4444-555555555555.jsonl"),

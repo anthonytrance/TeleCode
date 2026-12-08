@@ -85,4 +85,32 @@ describe("Claude runtime adoption", () => {
     await consume(adapter.sendPrompt({ sessionId: resumed.id, jobId: "next", input: { text: "follow-up" } }));
     expect(vi.mocked(runClaudeSdkTurn).mock.calls[1]?.[0].adoptedQuery).toBe(parked);
   });
+
+  it("does not report a park expiry while its drain hands the query to a new turn", async () => {
+    const stream: AsyncIterable<SdkMessageLike> = { async *[Symbol.asyncIterator]() {} };
+    const parked = new ParkedQuery(stream, new ClaudeSdkInputController(), "provider-id");
+    const states = vi.fn();
+    adapter.setParkStateHandler(states);
+    vi.mocked(runClaudeSdkTurn).mockImplementation(async function* (options) {
+      options.onParkStateChanged?.(true, parked);
+      yield { type: "assistant_message_complete", sessionId: options.sessionId, jobId: options.jobId, text: "ANSWER" };
+    });
+    const created = await adapter.createSession({ workspace });
+    await consume(adapter.sendPrompt({ sessionId: created.id, jobId: "first", input: { text: "hello" } }));
+    const initialOptions = vi.mocked(runClaudeSdkTurn).mock.calls[0]![0];
+    parked.beginDrain();
+    const takeOver = parked.takeOver.bind(parked);
+    vi.spyOn(parked, "takeOver").mockImplementation(async () => {
+      const result = takeOver();
+      queueMicrotask(() => {
+        initialOptions.onParkStateChanged?.(false, parked);
+        parked.endDrain();
+      });
+      return await result;
+    });
+    states.mockClear();
+    await consume(adapter.sendPrompt({ sessionId: created.id, jobId: "next", input: { text: "follow-up" } }));
+    expect(states.mock.calls.every((call) => call[1] === true)).toBe(true);
+    expect((await adapter.getSessionInfo(created.id)).id).toBe(created.id);
+  });
 });

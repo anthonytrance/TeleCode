@@ -51,7 +51,7 @@ const MAX_SESSION_CHARS = 600_000;
  * re-read, so without this stamp a logic change would leave stale extractions
  * in the index forever.
  */
-const EXTRACTION_VERSION = "3";
+const EXTRACTION_VERSION = "4";
 
 /** Codex rollouts wrap non-conversational context in user messages that start with these tags. */
 const SKIPPED_MESSAGE_TAGS = /^<(?:user_instructions|environment_context|turn_context|permissions|recommended_plugins|user_shell|system)[\s>]/i;
@@ -191,7 +191,7 @@ export class SessionSearchIndex {
         FROM docs
         JOIN files f ON f.path = docs.path
         WHERE docs MATCH ?
-        ORDER BY f.updated_at DESC
+        ORDER BY f.updated_at DESC, f.session_id ASC
         LIMIT ?
       `).all(match, limit) as Array<{
         provider: string;
@@ -343,12 +343,12 @@ export class SessionSearchIndex {
       extracted.sessionId,
       extracted.workspace,
       extracted.title,
-      Math.round(entry.mtimeMs),
+      extracted.updatedAt ?? Math.round(entry.mtimeMs),
       entry.mtimeMs,
       entry.size,
     );
     db.prepare("INSERT INTO docs (content, path) VALUES (?, ?)").run(
-      `${extracted.title}\n${extracted.content}`,
+      extracted.content,
       entry.filePath,
     );
   }
@@ -359,6 +359,7 @@ interface ExtractedSession {
   workspace: string;
   title: string;
   content: string;
+  updatedAt?: number;
 }
 
 function extractClaudeSession(raw: string, filePath: string): ExtractedSession {
@@ -367,11 +368,9 @@ function extractClaudeSession(raw: string, filePath: string): ExtractedSession {
   let workspace = "";
   let explicitTitle = "";
   let firstUserText = "";
+  let updatedAt: number | undefined;
 
   for (const line of raw.split(/\r?\n/)) {
-    if (total >= MAX_SESSION_CHARS) {
-      break;
-    }
     const trimmed = line.trim();
     if (!trimmed) {
       continue;
@@ -381,6 +380,10 @@ function extractClaudeSession(raw: string, filePath: string): ExtractedSession {
       entry = JSON.parse(trimmed) as JsonObject;
     } catch {
       continue;
+    }
+
+    if (entry.type === "user" || entry.type === "assistant") {
+      updatedAt = latestTimestamp(updatedAt, entry.timestamp);
     }
 
     if (typeof entry.cwd === "string" && entry.cwd.trim() && !workspace) {
@@ -415,7 +418,7 @@ function extractClaudeSession(raw: string, filePath: string): ExtractedSession {
       continue;
     }
 
-    if (!text) {
+    if (!text || total >= MAX_SESSION_CHARS) {
       continue;
     }
     const clipped = text.slice(0, MAX_MESSAGE_CHARS);
@@ -428,6 +431,7 @@ function extractClaudeSession(raw: string, filePath: string): ExtractedSession {
     workspace,
     title: explicitTitle || deriveSessionTitle(firstUserText) || "",
     content: parts.join("\n"),
+    updatedAt,
   };
 }
 
@@ -437,11 +441,9 @@ function extractCodexSession(raw: string, filePath: string): ExtractedSession {
   let sessionId = "";
   let workspace = "";
   let firstUserText = "";
+  let updatedAt: number | undefined;
 
   for (const line of raw.split(/\r?\n/)) {
-    if (total >= MAX_SESSION_CHARS) {
-      break;
-    }
     const trimmed = line.trim();
     if (!trimmed) {
       continue;
@@ -476,13 +478,15 @@ function extractCodexSession(raw: string, filePath: string): ExtractedSession {
       continue;
     }
 
+    updatedAt = latestTimestamp(updatedAt, entry.timestamp);
+
     let text = extractContentText(payload.content);
     const head = text.trimStart();
     if (!text || SKIPPED_MESSAGE_TAGS.test(head) || SKIPPED_INSTRUCTION_PREFIXES.test(head)) {
       continue;
     }
     text = stripTeleCodePlumbing(text);
-    if (!text) {
+    if (!text || total >= MAX_SESSION_CHARS) {
       continue;
     }
     if (role === "user" && !firstUserText) {
@@ -499,7 +503,29 @@ function extractCodexSession(raw: string, filePath: string): ExtractedSession {
     workspace,
     title: deriveSessionTitle(firstUserText) || "",
     content: parts.join("\n"),
+    updatedAt,
   };
+}
+
+function latestTimestamp(previous: number | undefined, timestamp: unknown): number | undefined {
+  const parsed = typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
+  return Number.isFinite(parsed) ? Math.max(previous ?? parsed, parsed) : previous;
+}
+
+/** Keep actual dialogue, excluding context injected alongside the request. */
+function conversationalText(text: string): string {
+  const cleaned = text
+    .replace(/<(system-reminder|user_instructions|environment_context|turn_context|permissions|recommended_plugins|user_shell|system|developer|memory|memories|agent_instructions|instructions)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/\r?\n\s*TeleCode channel context:[\s\S]*$/i, "")
+    .trim();
+  if (SKIPPED_MESSAGE_TAGS.test(cleaned) || SKIPPED_INSTRUCTION_PREFIXES.test(cleaned) ||
+      looksLikeCommandWrapper(cleaned) || /^Base directory for this skill:/i.test(cleaned)) return "";
+  // Older channel prompts put the transport context before the owner's words.
+  if (/^(?:Trusted )?TeleCode transport context:/i.test(cleaned)) {
+    const boundary = /\b(?:Owner|Guest) message(?: follows)?:\s*/i.exec(cleaned);
+    return boundary ? conversationalText(cleaned.slice(boundary.index + boundary[0].length)) : "";
+  }
+  return stripTeleCodePlumbing(cleaned);
 }
 
 /**
@@ -548,7 +574,7 @@ function extractMessageText(entry: JsonObject, blockType: string): string {
   const message = asObject(entry.message);
   const content = message?.content;
   if (typeof content === "string") {
-    return content.trim();
+    return conversationalText(content);
   }
   if (!Array.isArray(content)) {
     return "";
@@ -564,12 +590,8 @@ function extractMessageText(entry: JsonObject, blockType: string): string {
       }
       return "";
     })
-    .filter((text) => {
-      const head = text.trimStart();
-      // Harness-injected context rides along in user messages as extra text
-      // blocks; indexing it would make its words match every session.
-      return Boolean(head) && !head.startsWith("<system-reminder>") && !head.startsWith("Caveat: The messages below");
-    })
+    .map(conversationalText)
+    .filter(Boolean)
     .join("\n")
     .trim();
 }
@@ -577,7 +599,7 @@ function extractMessageText(entry: JsonObject, blockType: string): string {
 /** Extract text from a Codex rollout message content array. */
 function extractContentText(content: unknown): string {
   if (typeof content === "string") {
-    return content.trim();
+    return conversationalText(content);
   }
   if (!Array.isArray(content)) {
     return "";
@@ -596,6 +618,7 @@ function extractContentText(content: unknown): string {
       }
       return "";
     })
+    .map(conversationalText)
     .filter(Boolean)
     .join("\n")
     .trim();

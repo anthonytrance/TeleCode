@@ -8,10 +8,13 @@ import type { WhatsAppConfig } from "./config.js";
 import type { WhatsAppStore, OwnerSession, AgentBackend } from "./store.js";
 import { HermesGateway } from "./hermes.js";
 import { selectAgent } from "../routing/agent-selection.js";
+import type { ChannelUploadHold } from "../channel-router.js";
 
 export interface WhatsAppAgent {
   commandsOwnedByCore?: boolean;
-  run(chat: string, text: string, emit: (text: string) => Promise<void>, attachments?: { imagePaths?: string[]; filePaths?: string[] }, requestId?: string): Promise<void>;
+  run(chat: string, text: string, emit: (text: string) => Promise<void>, attachments?: { imagePaths?: string[]; filePaths?: string[] }, requestId?: string, uploadHold?: ChannelUploadHold): Promise<void>;
+  /** Reserve a place in the owner's upload batch before a media download starts. */
+  holdUpload?(chat: string, options?: { onlyIfOpen?: boolean }): ChannelUploadHold | undefined;
   abort(chat: string): Promise<void>;
   reset(chat: string, provider?: AgentBackend | "telecode", model?: string): Promise<string>;
   dispose(): Promise<void>;

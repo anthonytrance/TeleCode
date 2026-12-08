@@ -86,6 +86,7 @@ import {
 import type { CodexBackend, ClaudePermissionMode, ProgressDelivery, TeleCodeConfig, ToolVerbosity } from "./config.js";
 import { contextKeyFromCtx, isTopicContextKey, parseContextKey, type TelegramContextKey } from "./context-key.js";
 import { ChannelRouter, type ChannelGrant } from "./channel-router.js";
+import { UploadBatcher } from "./upload-batcher.js";
 import { HermesRuntime, type HermesSessionRow } from "./providers/hermes-runtime.js";
 import { HermesController, hermesAgentName, hermesProfile } from "./providers/hermes-controller.js";
 import { friendlyErrorText } from "./error-messages.js";
@@ -264,7 +265,58 @@ type QueuedPrompt = {
   chatId: TelegramChatId;
   session: CodexSessionRuntime;
   userInput: CodexPromptInput;
+  /** Set when the prompt carries uploaded files. Those are merged, never replaced. */
+  hasUploads?: boolean;
+  /** Artifact delivery and upload cleanup, run once the queued prompt has finished. */
+  onFinally?: () => Promise<void>;
 };
+
+/** One upload, typed message or voice note waiting in a lane's upload batch. */
+type UploadBatchFile = {
+  path: string;
+  name: string;
+  mimeType: string;
+  image: boolean;
+  /** Codex Telegram documents are staged per upload, each in its own inbox folder. */
+  staged?: StagedFile;
+  turnId?: string;
+};
+
+type UploadBatchItem = {
+  ctx: Context;
+  chatId: TelegramChatId;
+  provider: "claude" | "antigravity" | "codex";
+  /** Caption, typed text or voice transcript. */
+  text?: string;
+  files: UploadBatchFile[];
+  session?: CodexSessionRuntime;
+  cleanup?: () => Promise<void>;
+};
+
+/** What WhatsApp puts in when a file comes without a caption. Meaningless inside a batch. */
+const UPLOAD_PLACEHOLDER_TEXT = "Please describe the attached file.";
+
+function promptInputHasUploads(input: CodexPromptInput): boolean {
+  return typeof input !== "string" && Boolean(input.imagePaths?.length || input.stagedFileInstructions);
+}
+
+/** Two queued Codex prompts that should run as one, in order. */
+export function mergeCodexPromptInputs(first: CodexPromptInput, second: CodexPromptInput): CodexPromptInput {
+  const a = typeof first === "string" ? { text: first } : first;
+  const b = typeof second === "string" ? { text: second } : second;
+  const text = [a.text, b.text].map((part) => part?.trim()).filter(Boolean).join("\n\n");
+  const imagePaths = [...a.imagePaths ?? [], ...b.imagePaths ?? []];
+  // Channel prompts repeat the same channel context paragraph. Keep it once.
+  const paragraphs = [a.stagedFileInstructions, b.stagedFileInstructions]
+    .filter((part): part is string => Boolean(part))
+    .flatMap((part) => part.split(/\n{2,}/));
+  const stagedFileInstructions = [...new Set(paragraphs)].join("\n\n");
+  return {
+    ...(text ? { text } : {}),
+    ...(imagePaths.length ? { imagePaths } : {}),
+    ...(stagedFileInstructions ? { stagedFileInstructions } : {}),
+  };
+}
 
 type ClaudePromptRunSource = {
   ctx?: Context;
@@ -1328,10 +1380,24 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
         // A background turn still owns this runtime and disposes it when it ends.
         return;
       }
+      // Handing a park to a new turn also ends its drain. The selected lane
+      // owns that runtime now, even when an old background entry survived.
+      if ([...runningClaudeTurnByLane.values()].some((turn) => turn.descriptorId === sessionId) ||
+          (claudeSessions.get(background.contextKey)?.id === sessionId &&
+           isProviderForeground(background.contextKey, "claude"))) {
+        backgroundClaudeSessions.delete(sessionId);
+        return;
+      }
       // The park the user left behind has run out on its own. Nothing is
       // selected on it, so the runtime can go now.
       backgroundClaudeSessions.delete(sessionId);
       claudeParkActiveSessions.delete(sessionId);
+      // Provider switches can leave this descriptor cached in the lane. Keep
+      // the persisted transcript reference, but make the next selection resume
+      // a runtime instead of reusing the one we are about to dispose.
+      for (const [lane, descriptor] of claudeSessions) {
+        if (descriptor.id === sessionId) claudeSessions.delete(lane);
+      }
       bridgeLog("park", `background park ended, disposing session=${sessionId} lane=${background.contextKey}`);
       void disposeClaudeDescriptor(background.descriptor).catch((error) => {
         bridgeLog("park", `failed to dispose background session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1993,14 +2059,45 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
     chatId: TelegramChatId,
     session: CodexSessionRuntime,
     userInput: CodexPromptInput,
+    options: { hasUploads?: boolean; onFinally?: () => Promise<void> } = {},
   ): Promise<void> => {
-    const replaced = queuedPrompts.has(contextKey);
-    queuedPrompts.set(contextKey, { ctx, chatId, session, userInput });
+    const existing = queuedPrompts.get(contextKey);
+    const hasUploads = Boolean(options.hasUploads || promptInputHasUploads(userInput));
+    // Files must never be thrown away by a later message. Anything that meets a
+    // queued upload, or is one, joins the queued prompt instead of replacing it.
+    const merge = Boolean(existing && existing.session === session && (existing.hasUploads || hasUploads));
+    let onFinally = options.onFinally;
+    if (merge && existing) {
+      userInput = mergeCodexPromptInputs(existing.userInput, userInput);
+      const earlier = existing.onFinally;
+      const later = options.onFinally;
+      onFinally = earlier || later
+        ? async () => {
+          try {
+            await earlier?.();
+          } finally {
+            await later?.();
+          }
+        }
+        : undefined;
+    } else if (existing?.onFinally) {
+      await existing.onFinally().catch((error) => console.error("Queued prompt cleanup failed:", error));
+    }
+    queuedPrompts.set(contextKey, {
+      ctx,
+      chatId,
+      session,
+      userInput,
+      ...(merge || hasUploads ? { hasUploads: true } : {}),
+      ...(onFinally ? { onFinally } : {}),
+    });
     pendingQueuedPrompts.set(contextKey, { provider: "codex", text: userInput });
     const text = [
-      replaced
-        ? "Still working. I replaced the queued message with your latest one."
-        : "Still working. I queued this message and will run it next.",
+      merge
+        ? "Still working. I added this to the queued message, they run together next."
+        : existing
+          ? "Still working. I replaced the queued message with your latest one."
+          : "Still working. I queued this message and will run it next.",
       QUEUED_PROMPT_ACTION_HINT,
     ].join("\n");
     await safeReply(ctx, escapeHTML(text), { fallbackText: text });
@@ -3386,7 +3483,9 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
           queuedPrompts.delete(contextKey);
           clearQueuedPromptAction(contextKey);
           await setReaction(queued.ctx, "👀");
-          startUserPrompt(queued.ctx, contextKey, queued.chatId, queued.session, queued.userInput);
+          startUserPrompt(queued.ctx, contextKey, queued.chatId, queued.session, queued.userInput, {
+            ...(queued.onFinally ? { onFinally: queued.onFinally } : {}),
+          });
         }
       }
     })();
@@ -3758,6 +3857,9 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
 
     try {
       descriptor = await ensureClaudeSession(contextKey, deliverClaudeStatusMessage);
+      // The lane is starting a new turn on this descriptor. A prior background
+      // park must no longer own its disposal, including provider-only returns.
+      backgroundClaudeSessions.delete(descriptor.id);
       const jobId = `claude-job-${randomUUID().slice(0, 12)}`;
       const agentSession = ensureAgentSessionRecord(contextKey, "claude", {
         workspace: descriptor.workspace,
@@ -4934,7 +5036,11 @@ ${message}`,
     }
     const picks = buildRecentProviderSessionPicks(contextKey, MAX_PROVIDER_SESSION_LIST_LIMIT);
     const keys = new Set(picks.map(providerSessionPickKey));
-    return [...picks, ...searchPicks.filter((pick) => !keys.has(providerSessionPickKey(pick)))];
+    const all = [...picks, ...searchPicks.filter((pick) => !keys.has(providerSessionPickKey(pick)))];
+    const selected = agentSessions.getLane(contextKey)?.selectedSessionId;
+    return /^\d+$/.test(selection.trim())
+      ? all.filter((pick) => !selected || providerSessionPickAgentId(pick) !== selected)
+      : all;
   };
 
   const materializeProviderSessionPick = async (
@@ -5002,11 +5108,14 @@ ${message}`,
     const lines = [
       `Recent provider sessions (top-level only). Showing ${picks.length}. Selected: ${formatSelectedProviderSessionLabel(picks, lane.selectedSessionId)}.`,
       `Order: recently ${order === "used" ? "used" : "created"}. Change with /sessionorder used or /sessionorder created.`,
-      ...picks.map((pick, index) => formatProviderSessionPickLine(index + 1, pick, lane.selectedSessionId, order)),
+      ...picks.filter((pick) => lane.selectedSessionId && providerSessionPickAgentId(pick) === lane.selectedSessionId)
+        .map((pick) => formatProviderSessionPickLine("current", pick, lane.selectedSessionId, order)),
+      ...picks.filter((pick) => !lane.selectedSessionId || providerSessionPickAgentId(pick) !== lane.selectedSessionId)
+        .map((pick, index) => formatProviderSessionPickLine(index + 1, pick, lane.selectedSessionId, order)),
       "",
       limit < MAX_PROVIDER_SESSION_LIST_LIMIT ? `Use /sessions all for up to ${MAX_PROVIDER_SESSION_LIST_LIMIT} sessions.` : undefined,
       "Subagent child threads are omitted here; use /children while a Codex session is selected.",
-      "Use /switch 1 or /use 1 without listing first. /prev goes older; /next goes newer. Use /session for technical IDs.",
+      "Current has no number. Use /use current for it, or /use 1 for the most recent other session. /find numbers open its results. /prev goes older; /next goes newer.",
     ];
     return lines.filter((line): line is string => Boolean(line)).join("\n");
   };
@@ -5054,7 +5163,7 @@ ${message}`,
       );
     const existingPicks = pendingAgentSessionPickSources.get(contextKey) === "search"
       ? pendingAgentSessionPicks.get(contextKey)
-      : buildRecentProviderSessionPicks(contextKey, MAX_PROVIDER_SESSION_LIST_LIMIT);
+      : sessionSelectionPicks(contextKey, "1");
     let index = existingPicks?.findIndex(matches) ?? -1;
     if (index < 0) {
       try {
@@ -5299,7 +5408,7 @@ ${message}`,
       await safeReply(ctx, escapeHTML(message), { fallbackText: message });
       return true;
     }
-    if (/^(?:prev|previous|next|latest)$/i.test(rawSelection.trim())) {
+    if (/^(?:current|prev|previous|next|latest)$/i.test(rawSelection.trim())) {
       clearProviderSessionPicks(contextKey);
     }
     const picks = sessionSelectionPicks(contextKey, rawSelection);
@@ -5316,7 +5425,7 @@ ${message}`,
       return true;
     }
 
-    const listNumber = targetPick ? picks.indexOf(targetPick) + 1 : undefined;
+    const listNumber = /^\d+$/.test(rawSelection.trim()) ? picks.indexOf(targetPick) + 1 : undefined;
     if (targetPick.provider === "antigravity") {
       try {
         const target = await materializeProviderSessionPick(contextKey, targetPick, false);
@@ -5375,6 +5484,7 @@ ${message}`,
       const descriptor = adopted ?? (switchingClaudeSession
         ? await resumeClaudeAgentSession(contextKey, target)
         : currentClaude ?? await resumeClaudeAgentSession(contextKey, target));
+      backgroundClaudeSessions.delete(descriptor.id);
       registry.setActiveProvider(contextKey, "claude");
       agentSessions.selectSession(contextKey, target.id);
       persistAgentSessionState();
@@ -5554,6 +5664,27 @@ ${message}`,
     prompt: (ctx, text) => {
       const input = bot.channels.prompt(ctx, text);
       return typeof input === "string" ? { text: input } : { text: [input.text, input.stagedFileInstructions].filter(Boolean).join("\n\n"), imagePaths: input.imagePaths };
+    },
+    batch: (ctx, text) => {
+      const lane = contextKeyFromCtx(ctx);
+      if (!lane || !ctx.chat) return false;
+      // WhatsApp media reserved its slot before downloading. Plain text only joins a
+      // batch that is still open, and then sends it as soon as the files are in.
+      const files = bot.channels.attachments(ctx);
+      const fileCount = files.imagePaths.length + files.filePaths.length;
+      const hold = bot.channels.uploadHold(ctx) ?? uploadBatcher.hold(lane, { onlyIfOpen: fileCount === 0 });
+      if (!hold) return false;
+      hold.add({
+        ctx,
+        chatId: ctx.chat.id,
+        provider: "antigravity",
+        text,
+        files: [
+          ...files.imagePaths.map((file) => ({ path: file, name: path.basename(file), mimeType: "image/*", image: true })),
+          ...files.filePaths.map((file) => ({ path: file, name: path.basename(file), mimeType: "application/octet-stream", image: false })),
+        ],
+      }, { flushWhenReady: fileCount === 0 });
+      return true;
     },
     artifacts: (ctx, folder) => ctx.chat ? deliverArtifacts(ctx, ctx.chat.id, folder, ctx.message?.message_thread_id) : Promise.resolve(),
     buffer: (sessionId, text) => { outputBuffer.append(sessionId, { kind: "assistant", text, priority: false }); },
@@ -6791,6 +6922,7 @@ ${message}`,
     }
     if (action === "drop") {
       queuedPrompts.delete(contextKey);
+      await queued.onFinally?.().catch((error) => console.error("Queued prompt cleanup failed:", error));
       await reply("Dropped the queued message. Nothing was sent to Codex.");
       return;
     }
@@ -8048,7 +8180,7 @@ ${message}`,
         const tracked = trackedSessions.get(`codex:${hit.sessionId}`);
         const pick = tracked ? providerSessionPickFromAgentSession(tracked) : providerSessionPickFromCodexThread(thread);
         entries.push({
-          pick: hit.title ? { ...pick, title: cleanProviderSessionTitle(hit.title) } : pick,
+          pick: { ...pick, ...(hit.title ? { title: cleanProviderSessionTitle(hit.title) } : {}), updatedAt: hit.updatedAt },
           snippet: hit.snippet,
         });
         continue;
@@ -8059,7 +8191,7 @@ ${message}`,
       }
       const tracked = trackedSessions.get(`claude:${hit.sessionId}`);
       entries.push({
-        pick: tracked ? providerSessionPickFromAgentSession(tracked) : providerSessionPickFromClaudeTranscript(
+        pick: tracked ? { ...providerSessionPickFromAgentSession(tracked), updatedAt: hit.updatedAt } : providerSessionPickFromClaudeTranscript(
           {
             sessionId: hit.sessionId,
             workspace: hit.workspace || config.workspace,
@@ -8099,12 +8231,15 @@ ${message}`,
       })), snippet,
     }));
     const status = sessionSearch?.status();
-    if (status && !status.ready && !agyEntries.length) {
+    if (status && !status.ready) {
+      // Antigravity's saved messages are available before the transcript index.
+      // Do not present those partial matches as a complete cross-provider search.
+      clearProviderSessionPicks(contextKey);
       void sessionSearch!.refresh().catch(() => undefined);
       const progress = status.refreshing && status.pendingFiles > 0
         ? ` ${status.indexedFiles} sessions indexed, ${status.pendingFiles} still to go.`
         : ` ${status.indexedFiles} sessions indexed so far.`;
-      const message = `The session search index is still building.${progress} Try /find again in a minute.`;
+      const message = `Session search is still rebuilding Claude and Codex conversations.${progress} Try /find again in a minute.`;
       await safeReply(ctx, escapeHTML(message), { fallbackText: message });
       return;
     }
@@ -9773,7 +9908,31 @@ ${message}`,
       return;
     }
     clearProviderSessionPicks(rawContextKey);
+    // WhatsApp media reserved its batch slot before downloading. A plain message only
+    // joins a batch that is still open, and then sends it once the files are in.
+    const channelFiles = bot.channels.attachments(ctx);
+    const channelFileCount = channelFiles.imagePaths.length + channelFiles.filePaths.length;
+    const batchProvider = registry.getActiveProvider(rawContextKey);
+    const uploadHold = batchProvider === "claude" || batchProvider === "codex"
+      ? bot.channels.uploadHold(ctx) ?? uploadBatcher.hold(rawContextKey, { onlyIfOpen: channelFileCount === 0 })
+      : undefined;
+    const uploadBatchItem = (session?: CodexSessionRuntime): UploadBatchItem => ({
+      ctx,
+      chatId: ctx.chat.id,
+      provider: batchProvider === "codex" ? "codex" : "claude",
+      text: userText,
+      files: [
+        ...channelFiles.imagePaths.map((file) => ({ path: file, name: path.basename(file), mimeType: "image/*", image: true })),
+        ...channelFiles.filePaths.map((file) => ({ path: file, name: path.basename(file), mimeType: "application/octet-stream", image: false })),
+      ],
+      ...(session ? { session } : {}),
+    });
     const userInput = bot.channels.prompt(ctx, userText);
+    if (isClaudeActive(rawContextKey) && uploadHold) {
+      lastPromptInput.set(rawContextKey, userText);
+      uploadHold.add(uploadBatchItem(), { flushWhenReady: channelFileCount === 0 });
+      return;
+    }
     if (isClaudeActive(rawContextKey)) {
       const claudeText = typeof userInput === "string" ? userInput : [userInput.text, userInput.stagedFileInstructions].filter(Boolean).join("\n\n");
       lastPromptInput.set(rawContextKey, claudeText);
@@ -9782,30 +9941,41 @@ ${message}`,
       return;
     }
 
-    const contextSession = await getContextSession(ctx);
-    if (!contextSession) {
-      return;
-    }
+    try {
+      const contextSession = await getContextSession(ctx);
+      if (!contextSession) {
+        return;
+      }
 
-    const { contextKey, session } = contextSession;
-    if (/^\d+$/.test(userText) && pendingWorkspacePicks.has(contextKey)) {
-      await createNewThreadFromWorkspaceText(ctx, userText);
-      return;
-    }
+      const { contextKey, session } = contextSession;
+      if (/^\d+$/.test(userText) && pendingWorkspacePicks.has(contextKey)) {
+        await createNewThreadFromWorkspaceText(ctx, userText);
+        return;
+      }
 
-    if (await rejectPromptWhileInspecting(ctx, contextKey)) {
-      return;
-    }
+      if (await rejectPromptWhileInspecting(ctx, contextKey)) {
+        return;
+      }
 
-    if (isBusy(contextKey)) {
+      if (uploadHold) {
+        lastPromptInput.set(contextKey, userInput);
+        uploadHold.add(uploadBatchItem(session), { flushWhenReady: channelFileCount === 0 });
+        return;
+      }
+
+      if (isBusy(contextKey)) {
+        lastPromptInput.set(contextKey, userInput);
+        await queuePromptReply(ctx, contextKey, ctx.chat.id, session, userInput);
+        return;
+      }
+
       lastPromptInput.set(contextKey, userInput);
-      await queuePromptReply(ctx, contextKey, ctx.chat.id, session, userInput);
-      return;
+      await setReaction(ctx, "👀");
+      startUserPrompt(ctx, contextKey, ctx.chat.id, session, userInput);
+    } finally {
+      // No-op once the message joined the batch.
+      uploadHold?.release();
     }
-
-    lastPromptInput.set(contextKey, userInput);
-    await setReaction(ctx, "👀");
-    startUserPrompt(ctx, contextKey, ctx.chat.id, session, userInput);
   });
 
   bot.on(["message:voice", "message:audio"], async (ctx) => {
@@ -9838,6 +10008,27 @@ ${message}`,
       return;
     }
 
+    // A voice note recorded while files are still arriving belongs to them. Its slot
+    // keeps the batch open through transcription. It never opens a batch itself.
+    const voiceProvider = registry.getActiveProvider(contextKey);
+    const voiceHold = voiceProvider === "claude" || voiceProvider === "codex" || voiceProvider === "antigravity"
+      ? uploadBatcher.hold(contextKey, { onlyIfOpen: true })
+      : undefined;
+    try {
+      await handleVoiceNote(ctx, contextKey, chatId, session, fileId, voiceHold);
+    } finally {
+      voiceHold?.release();
+    }
+  });
+
+  async function handleVoiceNote(
+    ctx: Context & { message: NonNullable<Context["message"]> },
+    contextKey: TelegramContextKey,
+    chatId: TelegramChatId,
+    session: CodexSessionRuntime | undefined,
+    fileId: string,
+    voiceHold: ReturnType<typeof uploadBatcher.hold>,
+  ): Promise<void> {
     const busyState = getBusyState(contextKey);
     busyState.transcribing = true;
     let tempFilePath: string | undefined;
@@ -9888,6 +10079,17 @@ ${message}`,
 
     clearProviderSessionPicks(contextKey);
     lastPromptInput.set(contextKey, transcript);
+    if (voiceHold) {
+      voiceHold.add({
+        ctx,
+        chatId,
+        provider: registry.getActiveProvider(contextKey) === "antigravity" ? "antigravity" : isClaudeActive(contextKey) ? "claude" : "codex",
+        text: promptText,
+        files: [],
+        ...(session ? { session } : {}),
+      }, { flushWhenReady: true });
+      return;
+    }
     if (registry.getActiveProvider(contextKey) === "antigravity") {
       await antigravity.submit(ctx, { text: promptText });
     } else if (isClaudeActive(contextKey)) {
@@ -9902,7 +10104,206 @@ ${message}`,
       await setReaction(ctx, "👀");
       startUserPrompt(ctx, contextKey, chatId, session, promptText);
     }
+  }
+
+  // ── Upload batches ──────────────────────────────────────────────────────────
+  // Files sent in a row (five videos from WhatsApp, a Telegram album) used to become
+  // one turn each: the first ran alone and the rest were queued as unrelated messages,
+  // or on Codex replaced one another. Now every upload takes a batch slot the moment it
+  // arrives, the batch waits for all downloads plus a short quiet period, and goes to
+  // the agent as one message. Text or a voice note sent while files are still coming
+  // joins the batch and sends it as soon as the downloads are done.
+  const uploadBatchQuietMs = config.uploadBatchQuietMs ?? 0;
+  /** Lane → id of a queued Claude upload batch that later stragglers can still join. */
+  const queuedClaudeUploadEntries = new Map<TelegramContextKey, string>();
+
+  const uploadBatchText = (items: UploadBatchItem[]): string => {
+    const texts = items
+      .map((item) => item.text?.trim())
+      .filter((text): text is string => Boolean(text))
+      .filter((text) => items.length === 1 || text !== UPLOAD_PLACEHOLDER_TEXT);
+    return texts.join("\n\n");
+  };
+
+  const telegramUploadNote = (files: UploadBatchFile[]): string => {
+    if (files.length === 1) {
+      const [file] = files;
+      return `[The user sent a file via Telegram: ${file!.name} (${file!.mimeType}), saved at: ${file!.path}. Open it from there with your own tools.]`;
+    }
+    return [
+      `[The user sent ${files.length} files via Telegram in one go, in this order:`,
+      ...files.map((file) => `- ${file.name} (${file.mimeType}), saved at: ${file.path}`),
+      "Open them from there with your own tools.]",
+    ].join("\n");
+  };
+
+  /** Claude's prompt text for a batch. A single file gives exactly the old text. */
+  const claudeUploadPrompt = (items: UploadBatchItem[]): string => {
+    const last = items[items.length - 1]!;
+    const files = items.flatMap((item) => item.files);
+    const text = uploadBatchText(items);
+    if (bot.channels.isChannel(last.ctx)) {
+      const input = bot.channels.prompt(last.ctx, text || (files.length > 1 ? `The user sent ${files.length} files without a message.` : UPLOAD_PLACEHOLDER_TEXT), {
+        imagePaths: files.filter((file) => file.image).map((file) => file.path),
+        filePaths: files.filter((file) => !file.image).map((file) => file.path),
+      });
+      return typeof input === "string" ? input : [input.text, input.stagedFileInstructions].filter(Boolean).join("\n\n");
+    }
+    if (files.length === 0) {
+      return text;
+    }
+    const note = telegramUploadNote(files);
+    if (text) {
+      return `${text}\n\n${note}`;
+    }
+    return files.length === 1
+      ? `The user sent a file without a message.\n\n${note}`
+      : `The user sent ${files.length} files without a message.\n\n${note}`;
+  };
+
+  const dispatchClaudeUploadBatch = async (
+    key: TelegramContextKey,
+    items: UploadBatchItem[],
+    attempt = 0,
+  ): Promise<void> => {
+    const last = items[items.length - 1]!;
+    const busyState = getBusyState(key);
+    // handleClaudePrompt turns these away with "Still working on previous message".
+    // A batch is never turned away, it waits for the switch or transcription to end.
+    if ((busyState.switching || busyState.transcribing) && attempt < 120) {
+      setTimeout(() => {
+        void dispatchClaudeUploadBatch(key, items, attempt + 1).catch((error) => console.error("Upload batch dispatch failed:", error));
+      }, 500);
+      return;
+    }
+    const text = claudeUploadPrompt(items);
+    if (!text) {
+      return;
+    }
+    const fileCount = items.reduce((count, item) => count + item.files.length, 0);
+    bridgeLog("upload", `batch lane=${key} items=${items.length} files=${fileCount}`);
+    for (const item of items) {
+      void setReaction(item.ctx, "👀").catch(() => {});
+    }
+    lastPromptInput.set(key, uploadBatchText(items) || text);
+    if (isClaudeWorking(key) || claudeIntakeLocks.get(key)) {
+      // Stragglers that arrive while an earlier batch is still queued join it, so the
+      // whole upload runs as one follow-up instead of one per file.
+      const queuedId = queuedClaudeUploadEntries.get(key);
+      const queued = queuedId ? queuedClaudePrompts.get(queuedId) : undefined;
+      if (queued) {
+        const merged = `${queued.text}\n\n---\nMore from the same upload:\n\n${text}`;
+        queuedClaudePrompts.updateText(queued.id, merged);
+        const pending = pendingQueuedPrompts.get(key);
+        if (pending?.claudeEntryId === queued.id) {
+          pendingQueuedPrompts.set(key, { ...pending, text: merged });
+        }
+        const message = fileCount === 1
+          ? "Claude is still working. I added this file to the queued upload, it all runs together next."
+          : `Claude is still working. I added these ${fileCount} files to the queued upload, it all runs together next.`;
+        await safeReply(last.ctx, escapeHTML(message), { fallbackText: message });
+        return;
+      }
+      await queueClaudePromptReply(last.ctx, key, last.chatId, text);
+      const entry = queuedClaudePrompts.list(key).at(-1);
+      if (entry) {
+        queuedClaudeUploadEntries.set(key, entry.id);
+      }
+      return;
+    }
+    queuedClaudeUploadEntries.delete(key);
+    startClaudePrompt(last.ctx, key, last.chatId, text);
+  };
+
+  const dispatchCodexUploadBatch = async (key: TelegramContextKey, items: UploadBatchItem[]): Promise<void> => {
+    const last = items[items.length - 1]!;
+    const session = [...items].reverse().find((item) => item.session)?.session;
+    if (!session) {
+      return;
+    }
+    const files = items.flatMap((item) => item.files);
+    const text = uploadBatchText(items);
+    const staged = files.filter((file) => file.staged);
+    const firstStaged = staged[0];
+    const workspace = session.getCurrentWorkspace();
+    const outDir = firstStaged?.turnId ? outboxPath(workspace, firstStaged.turnId) : undefined;
+    if (outDir) {
+      await ensureOutDir(outDir);
+    }
+    let userInput: CodexPromptInput;
+    if (bot.channels.isChannel(last.ctx)) {
+      userInput = bot.channels.prompt(last.ctx, text || (files.length > 1 ? `The user sent ${files.length} files without a message.` : UPLOAD_PLACEHOLDER_TEXT), {
+        imagePaths: files.filter((file) => file.image).map((file) => file.path),
+        filePaths: files.filter((file) => !file.image).map((file) => file.path),
+      });
+    } else {
+      const imagePaths = files.filter((file) => !file.staged && file.image).map((file) => file.path);
+      userInput = {
+        ...(text ? { text } : {}),
+        ...(imagePaths.length ? { imagePaths } : {}),
+        ...(outDir ? { stagedFileInstructions: buildFileInstructions(staged.map((file) => file.staged!), outDir) } : {}),
+      };
+    }
+    const turnIds = [...new Set(staged.map((file) => file.turnId).filter((id): id is string => Boolean(id)))];
+    const cleanups = items.map((item) => item.cleanup).filter((cleanup): cleanup is () => Promise<void> => Boolean(cleanup));
+    const onFinally = async (): Promise<void> => {
+      try {
+        if (outDir) {
+          await deliverArtifacts(last.ctx, last.chatId, outDir, parseContextKey(key).messageThreadId);
+        }
+      } catch (artifactError) {
+        console.error("Failed to deliver artifacts:", artifactError);
+      } finally {
+        for (const turnId of turnIds) {
+          await cleanupInbox(workspace, turnId);
+        }
+        for (const cleanup of cleanups) {
+          await cleanup().catch(() => {});
+        }
+      }
+    };
+    bridgeLog("upload", `batch lane=${key} items=${items.length} files=${files.length} provider=codex`);
+    clearProviderSessionPicks(key);
+    lastPromptInput.set(key, userInput);
+    if (isBusy(key)) {
+      await queuePromptReply(last.ctx, key, last.chatId, session, userInput, { hasUploads: files.length > 0, onFinally });
+      return;
+    }
+    for (const item of items) {
+      void setReaction(item.ctx, "👀").catch(() => {});
+    }
+    startUserPrompt(last.ctx, key, last.chatId, session, userInput, { onFinally });
+  };
+
+  const dispatchAntigravityUploadBatch = async (items: UploadBatchItem[]): Promise<void> => {
+    const last = items[items.length - 1]!;
+    const files = items.flatMap((item) => item.files);
+    await antigravity.submit(last.ctx, {
+      text: claudeUploadPrompt(items),
+      ...(files.some((file) => file.image) ? { imagePaths: files.filter((file) => file.image).map((file) => file.path) } : {}),
+      ...(!bot.channels.isChannel(last.ctx) && files.some((file) => !file.image) ? { filePaths: files.filter((file) => !file.image).map((file) => file.path) } : {}),
+    });
+  };
+
+  const uploadBatcher = new UploadBatcher<UploadBatchItem>({
+    quietMs: uploadBatchQuietMs,
+    // Downloads have their own timeouts. This only guards against a hold that is never released.
+    maxWaitMs: 15 * 60_000,
+    flush: (key, items) => {
+      const provider = items[items.length - 1]!.provider;
+      const run = provider === "codex"
+        ? dispatchCodexUploadBatch(key, items)
+        : provider === "antigravity"
+          ? dispatchAntigravityUploadBatch(items)
+          : dispatchClaudeUploadBatch(key, items);
+      void run.catch((error) => {
+        console.error("Upload batch dispatch failed:", error);
+        const message = `I could not hand the uploaded files to the agent: ${friendlyErrorText(error)}`;
+        void safeReply(items[items.length - 1]!.ctx, escapeHTML(message), { fallbackText: message }).catch(() => {});
+      });
+    },
   });
+  bot.channels.uploadHolder = (chatId, options) => uploadBatcher.hold(String(chatId), options);
 
   /** Claude reads uploads with its own tools, so a document or photo is saved to
    * the inbox and its path is handed over with the caption. Unlike Codex uploads,
@@ -9926,6 +10327,8 @@ ${message}`,
       return;
     }
 
+    // Take the batch slot before the download, so the batch waits for this file.
+    const hold = uploadBatcher.hold(contextKey)!;
     let tempFilePath: string | undefined;
     let stagedFile: StagedFile;
     try {
@@ -9939,6 +10342,7 @@ ${message}`,
         maxFileSize: config.maxFileSize,
       });
     } catch (error) {
+      hold.release();
       await safeReply(ctx, `<b>Failed to receive file:</b> ${escapeHTML(friendlyErrorText(error))}`, {
         fallbackText: `Failed to receive file: ${friendlyErrorText(error)}`,
       });
@@ -9951,16 +10355,20 @@ ${message}`,
     void pruneClaudeInbox(path.dirname(path.dirname(stagedFile.localPath))).catch(() => {});
 
     const caption = ctx.message?.caption?.trim();
-    const fileNote = `[The user sent a file via Telegram: ${stagedFile.safeName} (${mimeType}), saved at: ${stagedFile.localPath}. Open it from there with your own tools.]`;
-    const promptText = caption ? `${caption}\n\n${fileNote}` : `The user sent a file without a message.\n\n${fileNote}`;
     clearProviderSessionPicks(contextKey);
     lastPromptInput.set(contextKey, caption || stagedFile.safeName);
-    if (provider === "antigravity") {
-      await antigravity.submit(ctx, { text: promptText, ...(mimeType.startsWith("image/") ? { imagePaths: [stagedFile.localPath] } : { filePaths: [stagedFile.localPath] }) });
-    } else {
-      await setReaction(ctx, "👀");
-      startClaudePrompt(ctx, contextKey, chatId, promptText);
-    }
+    hold.add({
+      ctx,
+      chatId,
+      provider,
+      ...(caption ? { text: caption } : {}),
+      files: [{
+        path: stagedFile.localPath,
+        name: stagedFile.safeName,
+        mimeType,
+        image: mimeType.startsWith("image/"),
+      }],
+    });
   }
 
   bot.on("message:photo", async (ctx) => {
@@ -9991,47 +10399,41 @@ ${message}`,
     if (await rejectPromptWhileInspecting(ctx, contextKey)) {
       return;
     }
-    if (isBusy(contextKey)) {
-      await sendBusyReply(ctx);
-      return;
-    }
-
+    // A busy lane no longer turns photos away: the upload batch queues them.
     const photos = ctx.message.photo;
     const photo = photos[photos.length - 1];
     if (!photo) {
       return;
     }
 
-    const busyState = getBusyState(contextKey);
-    busyState.transcribing = true;
+    const hold = uploadBatcher.hold(contextKey)!;
     let tempFilePath: string | undefined;
 
     try {
       await ctx.api.sendChatAction(chatId, "upload_photo");
       tempFilePath = await downloadTelegramFile(ctx.api, config.telegramBotToken, photo.file_id, 20 * 1024 * 1024);
     } catch (error) {
+      hold.release();
       await safeReply(ctx, `<b>Failed to download photo:</b> ${escapeHTML(friendlyErrorText(error))}`, {
         fallbackText: `Failed to download photo: ${friendlyErrorText(error)}`,
       });
       return;
-    } finally {
-      busyState.transcribing = false;
-      if (!tempFilePath) {
-        // Download failed — nothing to clean up further
-      }
     }
 
     const caption = ctx.message.caption?.trim();
-    const promptInput: { text?: string; imagePaths: string[] } = { imagePaths: [tempFilePath] };
-    clearProviderSessionPicks(contextKey);
+    const photoPath = tempFilePath;
     if (caption) {
-      promptInput.text = caption;
       lastPromptInput.set(contextKey, caption);
     }
-    await setReaction(ctx, "👀");
-    startUserPrompt(ctx, contextKey, chatId, session, promptInput, {
-      onFinally: async () => {
-        await unlink(tempFilePath).catch(() => {});
+    hold.add({
+      ctx,
+      chatId,
+      provider: "codex",
+      ...(caption ? { text: caption } : {}),
+      files: [{ path: photoPath, name: path.basename(photoPath), mimeType: "image/jpeg", image: true }],
+      session,
+      cleanup: async () => {
+        await unlink(photoPath).catch(() => {});
       },
     });
   });
@@ -10074,11 +10476,7 @@ ${message}`,
     if (await rejectPromptWhileInspecting(ctx, contextKey)) {
       return;
     }
-    if (isBusy(contextKey)) {
-      await sendBusyReply(ctx);
-      return;
-    }
-
+    // A busy lane no longer turns files away: the upload batch queues them.
     if (doc.file_size && doc.file_size > config.maxFileSize) {
       const sizeMB = Math.round(doc.file_size / 1024 / 1024);
       const maxMB = Math.round(config.maxFileSize / 1024 / 1024);
@@ -10088,20 +10486,18 @@ ${message}`,
       return;
     }
 
-    const busyState = getBusyState(contextKey);
-    busyState.transcribing = true;
+    const hold = uploadBatcher.hold(contextKey)!;
     let tempFilePath: string | undefined;
 
     try {
       await ctx.api.sendChatAction(chatId, "typing");
       tempFilePath = await downloadTelegramFile(ctx.api, config.telegramBotToken, doc.file_id, config.maxFileSize);
     } catch (error) {
+      hold.release();
       await safeReply(ctx, `<b>Failed to download file:</b> ${escapeHTML(friendlyErrorText(error))}`, {
         fallbackText: `Failed to download file: ${friendlyErrorText(error)}`,
       });
       return;
-    } finally {
-      busyState.transcribing = false;
     }
 
     const turnId = randomUUID().slice(0, 12);
@@ -10118,6 +10514,7 @@ ${message}`,
         maxFileSize: config.maxFileSize,
       });
     } catch (error) {
+      hold.release();
       await safeReply(ctx, `<b>Failed to stage file:</b> ${escapeHTML(friendlyErrorText(error))}`, {
         fallbackText: `Failed to stage file: ${friendlyErrorText(error)}`,
       });
@@ -10128,38 +10525,32 @@ ${message}`,
       }
     }
 
+    const caption = ctx.message.caption?.trim();
+    if (caption) {
+      lastPromptInput.set(contextKey, caption);
+    }
+    hold.add({
+      ctx,
+      chatId,
+      provider: "codex",
+      ...(caption ? { text: caption } : {}),
+      files: [{
+        path: stagedFile.localPath,
+        name: stagedFile.safeName,
+        mimeType,
+        image: false,
+        staged: stagedFile,
+        turnId,
+      }],
+      session,
+    });
+
     await safeReply(ctx, `📎 <b>Received:</b> <code>${escapeHTML(stagedFile.safeName)}</code>`, {
       fallbackText: `📎 Received: ${stagedFile.safeName}`,
     });
 
     // Keep typing visible during the gap between staging and prompt execution
     await ctx.api.sendChatAction(chatId, "typing").catch(() => {});
-
-    const outDir = outboxPath(workspace, turnId);
-    await ensureOutDir(outDir);
-
-    const promptInput: CodexPromptInput = {
-      stagedFileInstructions: buildFileInstructions([stagedFile], outDir),
-    };
-    clearProviderSessionPicks(contextKey);
-    const caption = ctx.message.caption?.trim();
-    if (caption) {
-      promptInput.text = caption;
-      lastPromptInput.set(contextKey, caption);
-    }
-
-    await setReaction(ctx, "👀");
-    startUserPrompt(ctx, contextKey, chatId, session, promptInput, {
-      onFinally: async () => {
-        try {
-          await deliverArtifacts(ctx, chatId, outDir, parseContextKey(contextKey).messageThreadId);
-        } catch (artifactError) {
-          console.error("Failed to deliver artifacts:", artifactError);
-        } finally {
-          await cleanupInbox(workspace, turnId);
-        }
-      },
-    });
   });
 
   // Registered last, so it only sees messages no handler above took. Say so
@@ -11691,11 +12082,15 @@ function resolveProviderSessionPick(
   }
 
   if (value.toLowerCase() === "latest") {
-    return picks[0];
+    return picks.find((pick) => !selectedSessionId || providerSessionPickAgentId(pick) !== selectedSessionId);
+  }
+
+  if (value.toLowerCase() === "current") {
+    return selectedSessionId ? picks.find((pick) => providerSessionPickAgentId(pick) === selectedSessionId) : undefined;
   }
 
   if (/^(prev|previous|next)$/i.test(value)) {
-    const current = picks.findIndex((pick) => providerSessionPickAgentId(pick) === selectedSessionId);
+    const current = selectedSessionId ? picks.findIndex((pick) => providerSessionPickAgentId(pick) === selectedSessionId) : -1;
     if (current < 0) {
       return value.toLowerCase() === "next" ? undefined : picks[0];
     }
@@ -11736,7 +12131,7 @@ function formatSelectedProviderSessionLabel(picks: ProviderSessionPick[], select
   if (!selected) {
     return "current session";
   }
-  return `#${picks.indexOf(selected) + 1}, ${formatProviderDisplayName(selected.provider)}`;
+  return `current, ${formatProviderDisplayName(selected.provider)}`;
 }
 
 function formatUnifiedSessionLine(index: number, session: AgentSessionRecord, selectedSessionId?: string): string {
@@ -11747,14 +12142,16 @@ function formatUnifiedSessionLine(index: number, session: AgentSessionRecord, se
   return `${index}. ${session.provider} ${session.status}${selected}${running} - ${label}${providerSession} - ${getWorkspaceShortName(session.workspace)}`;
 }
 
-function formatProviderSessionPickLine(index: number, pick: ProviderSessionPick, selectedSessionId?: string, order?: "used" | "created"): string {
-  const selected = providerSessionPickAgentId(pick) === selectedSessionId ? ", selected" : "";
+function formatProviderSessionPickLine(index: number | "current", pick: ProviderSessionPick, selectedSessionId?: string, order?: "used" | "created"): string {
+  const selected = selectedSessionId && providerSessionPickAgentId(pick) === selectedSessionId ? ", selected" : "";
   const running = pick.status === "running" ? ", running" : "";
   const old = pick.kind === "agent" ? "" : ", old";
   const title = trimLine(pick.title || "(untitled)", 82);
   const workspace = getWorkspaceShortName(pick.workspace);
   const timestamp = order === "created" ? pick.createdAt : order === "used" ? pick.lastSelectedAt ?? pick.updatedAt : pick.updatedAt;
-  const age = `${order === "created" ? "created " : ""}${formatRelativeTime(new Date(timestamp))}`;
+  const date = new Date(timestamp);
+  const calendar = date.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  const age = `${order === "created" ? "created " : ""}${calendar} (${formatRelativeTime(date)})`;
   return `${index}. ${formatProviderDisplayName(pick.provider)}${selected}${running}${old}, ${age}, ${workspace}: ${title}`;
 }
 
@@ -11834,6 +12231,7 @@ type ClaudeTranscriptScan = {
   explicitTitle: string;
   fallbackTitle: string;
   createdAt?: number;
+  updatedAt?: number;
 };
 
 function scanClaudeTranscriptLines(
@@ -11859,6 +12257,10 @@ function scanClaudeTranscriptLines(
       if (Number.isFinite(timestamp)) {
         scan.createdAt = timestamp;
       }
+    }
+    if ((entry.type === "user" || entry.type === "assistant") && typeof entry.timestamp === "string") {
+      const timestamp = Date.parse(entry.timestamp);
+      if (Number.isFinite(timestamp)) scan.updatedAt = Math.max(scan.updatedAt ?? timestamp, timestamp);
     }
 
     if (typeof entry.cwd === "string" && entry.cwd.trim()) {
@@ -11957,7 +12359,7 @@ function readClaudeTranscriptSummary(
   }
 
   const scan: ClaudeTranscriptScan = { workspace: "", topicWorkspace: "", explicitTitle: "", fallbackTitle: "" };
-  scanClaudeTranscriptLines(window.head, scan, { earlyBreak: true, allowFallbackTitle: true });
+  scanClaudeTranscriptLines(window.head, scan, { earlyBreak: false, allowFallbackTitle: true });
   if (window.tail !== undefined) {
     // The latest title and cwd live at the end of a long transcript; the first
     // user prompt does not, so the tail never supplies the fallback title.
@@ -11976,7 +12378,7 @@ function readClaudeTranscriptSummary(
     workspace: scan.workspace || path.dirname(file.path),
     title: scan.explicitTitle || resolvedFallbackTitle || `Claude session ${file.sessionId.slice(0, 8)}`,
     createdAt: scan.createdAt ?? file.updatedAt,
-    updatedAt: file.updatedAt,
+    updatedAt: scan.updatedAt ?? file.updatedAt,
   };
   claudeTranscriptSummaryCache.set(file.path, { mtimeMs: file.updatedAt, size: window.size, summary });
   return summary;

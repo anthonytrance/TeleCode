@@ -30,7 +30,14 @@ interface ChannelInput {
   port: ChannelPort;
   imagePaths?: string[];
   filePaths?: string[];
+  uploadHold?: ChannelUploadHold;
 }
+/** A reserved place in the lane's upload batch, taken before a download starts. */
+export interface ChannelUploadHold {
+  add(item: unknown, options?: { flushWhenReady?: boolean }): void;
+  release(): void;
+}
+export type ChannelUploadHolder = (chatId: number, options: { onlyIfOpen?: boolean }) => ChannelUploadHold | undefined;
 interface ChannelMenu { entries: Array<{ label: string; data: string }>; messageId: number; expires: number }
 
 /** Adapter addresses occupy a range outside Telegram's 52-bit chat-id space.
@@ -50,6 +57,8 @@ export class ChannelRouter {
   private readonly menus = new Map<number, ChannelMenu>();
   private nextMessage = 1;
   private nextUpdate = 1;
+  /** Installed by the bot, which owns the upload batches. */
+  uploadHolder?: ChannelUploadHolder;
 
   install(bot: Bot<Context>): void {
     bot.api.config.use(async (previous, method, payload, signal) => {
@@ -107,7 +116,13 @@ export class ChannelRouter {
     return id;
   }
 
-  async dispatch(bot: Bot<Context>, port: ChannelPort, text: string, attachments: { imagePaths?: string[]; filePaths?: string[] } = {}, nativeMessageId?: string): Promise<void> {
+  /** Reserve an upload batch slot for a message whose media is still downloading. */
+  holdUpload(port: ChannelPort, options: { onlyIfOpen?: boolean } = {}): ChannelUploadHold | undefined {
+    if (!port.authorize()) return undefined;
+    return this.uploadHolder?.(this.bind(port), options);
+  }
+
+  async dispatch(bot: Bot<Context>, port: ChannelPort, text: string, attachments: { imagePaths?: string[]; filePaths?: string[] } = {}, nativeMessageId?: string, uploadHold?: ChannelUploadHold): Promise<void> {
     if (!port.authorize()) throw new Error("Unauthorized channel author.");
     const chatId = this.bind(port), messageId = this.nextMessage++;
     if (nativeMessageId) this.nativeIds.set(`${chatId}:${messageId}`, nativeMessageId);
@@ -123,13 +138,20 @@ export class ChannelRouter {
       const command = !hasFiles && /^\/[a-zA-Z0-9_]+(?:@\w+)?(?=\s|$)/.exec(text);
       update = { update_id: this.nextUpdate++, message: { ...message, ...(command ? { entities: [{ type: "bot_command", offset: 0, length: command[0].length }] } : {}) } };
     }
-    this.inputs.set(update, { port, ...attachments });
+    this.inputs.set(update, { port, ...attachments, ...(uploadHold ? { uploadHold } : {}) });
     await bot.handleUpdate(update);
   }
 
   authorized(ctx: Context): boolean { return this.inputs.get(ctx.update)?.port.authorize() === true; }
   label(ctx: Context): string { return this.inputs.get(ctx.update)?.port.label ?? "Telegram"; }
   isChannel(ctx: Context): boolean { return this.inputs.has(ctx.update); }
+  /** The batch slot reserved for this message before its download, if any. */
+  uploadHold(ctx: Context): ChannelUploadHold | undefined { return this.inputs.get(ctx.update)?.uploadHold; }
+  /** Attachments that came with this channel message. */
+  attachments(ctx: Context): { imagePaths: string[]; filePaths: string[] } {
+    const input = this.inputs.get(ctx.update);
+    return { imagePaths: input?.imagePaths ?? [], filePaths: input?.filePaths ?? [] };
+  }
   grant(ctx: Context): ChannelGrant | undefined { return this.inputs.get(ctx.update)?.port.grant; }
   reactionsEnabled(ctx: Context): boolean { return this.inputs.get(ctx.update)?.port.reactionsEnabled?.() === true; }
   reactionSetting(ctx: Context, enabled?: boolean): boolean {
@@ -148,9 +170,11 @@ export class ChannelRouter {
   labelOf(chatId: string | number): string { return this.ports.get(Number(chatId))?.label ?? "Telegram"; }
   limit(chatId: string | number): number | undefined { return this.ports.get(Number(chatId))?.documentLimit; }
 
-  prompt(ctx: Context, text: string): CodexPromptInput {
-    const input = this.inputs.get(ctx.update);
-    if (!input) return text;
+  /** With override, builds the prompt for a whole upload batch instead of this one message. */
+  prompt(ctx: Context, text: string, override?: { imagePaths?: string[]; filePaths?: string[] }): CodexPromptInput {
+    const stored = this.inputs.get(ctx.update);
+    if (!stored) return text;
+    const input = override ? { ...stored, ...override } : stored;
     const files = [...input.imagePaths ?? [], ...input.filePaths ?? []];
     const who = input.port.grant ? "Guest" : "Owner";
     return { text,
