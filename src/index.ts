@@ -41,6 +41,7 @@ try {
   await bot.init();
   await registerCommands(bot);
   bot.startSessionSearchIndexing();
+  bot.startAutoUpdater();
   try {
     whatsapp = await startWhatsApp(config, { bot, registry });
   } catch (error) {

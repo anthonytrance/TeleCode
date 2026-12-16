@@ -226,7 +226,7 @@ export class HermesController {
     }
     if (!active) return false;
     // These are TeleCode's shared navigation, policy and provider controls.
-    if (name && ["provider", "codex", "claude", "new", "help", "health", "sessions", "switch", "use", "prev", "previous", "next", "sessionorder", "find", "search", "jobs", "alljobs", "replay", "saxo_approve", "reactions", "typing", "verbosity", "velocity", "progress"].includes(name)) return false;
+    if (name && ["provider", "codex", "claude", "new", "help", "health", "update", "sessions", "switch", "use", "prev", "previous", "next", "sessionorder", "find", "search", "jobs", "alljobs", "replay", "saxo_approve", "reactions", "typing", "verbosity", "velocity", "progress"].includes(name)) return false;
     const target = await this.select(lane);
     if (name === "abort" || name === "stop") {
       if (argument) return false;
@@ -315,6 +315,9 @@ export class HermesController {
       } finally { clearInterval(typing); this.hooks.persist(); this.active.delete(target.id); }
     })();
     this.active.set(target.id, task);
+  }
+  hasActiveWork(): boolean {
+    return this.active.size > 0;
   }
   async dispose(): Promise<void> {
     for (const id of this.active.keys()) {

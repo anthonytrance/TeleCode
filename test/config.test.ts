@@ -154,6 +154,11 @@ describe("loadConfig", () => {
       claudeBackend: "pty",
       claudeMaxParallelTurns: 3,
       codexMaxParallelTurns: 3,
+      autoUpdateMode: "off",
+      autoUpdateIntervalMinutes: 360,
+      updateRemote: undefined,
+      updateBranch: undefined,
+      restartCommand: undefined,
     });
   });
 

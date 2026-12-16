@@ -114,6 +114,7 @@ export function renderHelpMessage(): DualText {
         ["/start", "Welcome & status"],
         ["/help", "This reference"],
         ["/health", "Bridge health & delivery diagnostics"],
+        ["/update", "Check TeleCode and provider updates (/update apply, /update providers, /update all)"],
         ["/voice", "Voice transcription status"],
       ],
     },

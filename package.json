@@ -24,6 +24,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "whatsapp": "node dist/whatsapp-cli.js",
+    "update": "node scripts/update.mjs",
     "test": "vitest run",
     "test:claude-smoke": "npm run build && node scripts/claude-provider-smoke.mjs",
     "test:claude-tool-smoke": "npm run build && node scripts/claude-tool-smoke.mjs",

@@ -11,6 +11,19 @@ import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
 import * as pty from "node-pty";
 
 import { bridgeLog, initBridgeLog } from "./bridge-log.js";
+import {
+  applyProviderUpdates,
+  applyTeleCodeUpdate,
+  checkForUpdates,
+  checkRepoUpdate,
+  formatProviderUpdateResult,
+  formatUpdateCheckReport,
+  loadUpdateState,
+  resolveRepoDir,
+  saveUpdateState,
+  triggerConfiguredRestart,
+  type CommandRunner,
+} from "./updater.js";
 import { getPeerReviewSessionIds } from "./peer-review-sessions.js";
 import { ModelPicker } from "./model-picker.js";
 import { listConfiguredCodexMcpServers } from "./codex-mcp-toggle.js";
@@ -176,6 +189,7 @@ const TELECODE_COMMANDS_WHILE_CLAUDE_ACTIVE = new Set([
   "start",
   "help",
   "health",
+  "update",
   "jobs",
   "alljobs",
   "retry",
@@ -414,9 +428,25 @@ export interface TeleCodeBot extends Bot<Context> {
   disposeProviders(): Promise<void>;
   /** Kick off the initial background build of the /find session search index. */
   startSessionSearchIndexing(): void;
+  /** Start opt-in periodic update checks when TELECODE_AUTO_UPDATE is notify or apply. */
+  startAutoUpdater(): void;
+  /** Run one auto-update check cycle (exposed for deterministic testing). */
+  runAutoUpdateTick(): Promise<void>;
 }
 
-export function createBot(config: TeleCodeConfig, registry: SessionRegistry, options: { hermesRuntime?: HermesRuntime; hermesRuntimeFor?: (profile: string) => HermesRuntime; hermesProfiles?: () => string[]; antigravityAdapter?: AntigravityProviderAdapter } = {}): TeleCodeBot {
+export function createBot(
+  config: TeleCodeConfig,
+  registry: SessionRegistry,
+  options: {
+    hermesRuntime?: HermesRuntime;
+    hermesRuntimeFor?: (profile: string) => HermesRuntime;
+    hermesProfiles?: () => string[];
+    antigravityAdapter?: AntigravityProviderAdapter;
+    updaterRunner?: CommandRunner;
+    updaterRepoDir?: string;
+    onRestartExit?: () => Promise<void> | void;
+  } = {},
+): TeleCodeBot {
   const bot = new Bot<Context>(config.telegramBotToken) as TeleCodeBot;
   const userQuestions = new UserQuestions();
   const asyncQuestionSessions = new Map<string, CodexSessionRuntime>();
@@ -864,8 +894,141 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
     await claudeAdapter.dispose(descriptor.id);
   };
 
+  let updateInProgress = false;
+  let autoUpdateInitialTimer: ReturnType<typeof setTimeout> | undefined;
+  let autoUpdateIntervalTimer: ReturnType<typeof setInterval> | undefined;
+
+  const stopAutoUpdater = (): void => {
+    if (autoUpdateInitialTimer) {
+      clearTimeout(autoUpdateInitialTimer);
+      autoUpdateInitialTimer = undefined;
+    }
+    if (autoUpdateIntervalTimer) {
+      clearInterval(autoUpdateIntervalTimer);
+      autoUpdateIntervalTimer = undefined;
+    }
+  };
+
+  const hasActiveWorkAcrossAllLanes = (): boolean => {
+    if (runningCodexTurnByLane.size > 0 || backgroundCodexTurns.size > 0) return true;
+    if (runningClaudeTurnByLane.size > 0 || backgroundClaudeTurns.size > 0) return true;
+    if (queuedPrompts.size > 0) return true;
+    for (const lane of registry.listContexts()) {
+      if (queuedClaudePrompts.depth(lane.contextKey) > 0) return true;
+    }
+    for (const [, state] of contextBusy) {
+      if (state.processing || state.switching || state.transcribing) return true;
+    }
+    for (const [, providers] of busyProviders) {
+      if (providers.size > 0) return true;
+    }
+    if (antigravity.hasActiveWork() || hermes.hasActiveWork()) return true;
+    return false;
+  };
+
+  const updaterBaseOptions = () => ({
+    repoDir: options.updaterRepoDir ?? resolveRepoDir(),
+    remote: config.updateRemote,
+    branch: config.updateBranch,
+    claudeBin: config.claudeBin,
+    runner: options.updaterRunner,
+  });
+
+  const runAutoUpdateTick = async (): Promise<void> => {
+    const mode = config.autoUpdateMode ?? "off";
+    if (mode === "off" || updateInProgress) {
+      return;
+    }
+    const ownerChatId = config.telegramAllowedUserIds[0];
+    if (!ownerChatId) {
+      return;
+    }
+    const stateFile = path.join(config.workspace, ".telecode", "update-state.json");
+    const state = loadUpdateState(stateFile);
+    updateInProgress = true;
+    try {
+      const repoStatus = await checkRepoUpdate(updaterBaseOptions());
+      state.lastCheckedAt = new Date().toISOString();
+      if (!repoStatus.available || repoStatus.error || repoStatus.behind <= 0 || !repoStatus.upstreamFullCommit) {
+        saveUpdateState(stateFile, state);
+        return;
+      }
+
+      const targetSha = repoStatus.upstreamFullCommit;
+      const commitsPreview = repoStatus.incomingCommits.slice(0, 5).map((line) => `- ${line}`).join("\n");
+
+      if (mode === "notify") {
+        if (state.lastNotifiedCommit === targetSha) {
+          saveUpdateState(stateFile, state);
+          return;
+        }
+        state.lastNotifiedCommit = targetSha;
+        saveUpdateState(stateFile, state);
+        const message = [
+          `TeleCode update available on ${repoStatus.remote}/${repoStatus.upstreamBranch}: ${repoStatus.behind} new commit${repoStatus.behind === 1 ? "" : "s"} (${repoStatus.currentCommit} to ${repoStatus.upstreamCommit}).`,
+          commitsPreview,
+          "Send /update apply to install.",
+        ].filter(Boolean).join("\n");
+        await sendTextMessage(bot.api, ownerChatId, escapeHTML(message), { fallbackText: message });
+        return;
+      }
+
+      if (hasActiveWorkAcrossAllLanes()) {
+        saveUpdateState(stateFile, state);
+        return;
+      }
+
+      if (state.lastFailedCommit === targetSha) {
+        saveUpdateState(stateFile, state);
+        return;
+      }
+
+      if (repoStatus.dirty || repoStatus.ahead > 0) {
+        if (state.lastNotifiedCommit !== targetSha) {
+          state.lastNotifiedCommit = targetSha;
+          saveUpdateState(stateFile, state);
+          const reason = repoStatus.dirty
+            ? "the working tree has uncommitted changes"
+            : `local branch is ${repoStatus.ahead} commit${repoStatus.ahead === 1 ? "" : "s"} ahead`;
+          const message = `Auto-update skipped (${repoStatus.currentCommit} to ${repoStatus.upstreamCommit}) because ${reason}. Run /update check for details.`;
+          await sendTextMessage(bot.api, ownerChatId, escapeHTML(message), { fallbackText: message });
+        }
+        return;
+      }
+
+      const applied = await applyTeleCodeUpdate(updaterBaseOptions());
+      if (applied.status === "updated") {
+        state.lastNotifiedCommit = targetSha;
+        delete state.lastFailedCommit;
+        saveUpdateState(stateFile, state);
+        const restart = await triggerConfiguredRestart(config.restartCommand, {
+          cwd: updaterBaseOptions().repoDir,
+          onExit: options.onRestartExit ?? (async () => {
+            await disposeProviderSessions();
+            registry.disposeAll();
+          }),
+        });
+        const message = [
+          applied.message,
+          commitsPreview,
+          restart.detail,
+        ].filter(Boolean).join("\n");
+        await sendTextMessage(bot.api, ownerChatId, escapeHTML(message), { fallbackText: message });
+      } else if (applied.status === "rolled-back" || applied.status === "failed") {
+        state.lastFailedCommit = targetSha;
+        saveUpdateState(stateFile, state);
+        await sendTextMessage(bot.api, ownerChatId, escapeHTML(applied.message), { fallbackText: applied.message });
+      }
+    } catch (error) {
+      console.warn("Auto-update check failed:", error instanceof Error ? error.message : String(error));
+    } finally {
+      updateInProgress = false;
+    }
+  };
+
   const disposeProviderSessions = async (): Promise<void> => {
     bridgeLog("shutdown", "disposing provider sessions");
+    stopAutoUpdater();
     await antigravity.dispose();
     await hermes.dispose();
     if (!claudeAdapter) {
@@ -876,6 +1039,25 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
   };
 
   bot.disposeProviders = disposeProviderSessions;
+  bot.runAutoUpdateTick = runAutoUpdateTick;
+  bot.startAutoUpdater = () => {
+    const mode = config.autoUpdateMode ?? "off";
+    if (mode === "off") {
+      return;
+    }
+    stopAutoUpdater();
+    const intervalMs = Math.max(5, config.autoUpdateIntervalMinutes ?? 360) * 60_000;
+    autoUpdateInitialTimer = setTimeout(() => {
+      autoUpdateInitialTimer = undefined;
+      void runAutoUpdateTick();
+    }, 60_000);
+    autoUpdateInitialTimer.unref?.();
+    autoUpdateIntervalTimer = setInterval(() => {
+      void runAutoUpdateTick();
+    }, intervalMs);
+    autoUpdateIntervalTimer.unref?.();
+    bridgeLog("startup", `auto-updater enabled mode=${mode} intervalMinutes=${Math.round(intervalMs / 60_000)}`);
+  };
 
   // Deliberately not started from createBot: tests build bots without wanting a
   // background crawl of the real transcript directories. index.ts triggers this
@@ -6084,6 +6266,130 @@ ${message}`,
     });
   });
 
+  bot.command("update", async (ctx) => {
+    const contextKey = contextKeyFromCtx(ctx);
+    if ((contextKey && guestGrants.has(contextKey)) || bot.channels.grant(ctx)) {
+      await safeReply(ctx, escapeHTML("/update is only available to the bridge owner."), {
+        fallbackText: "/update is only available to the bridge owner.",
+      });
+      return;
+    }
+
+    const arg = getCommandArgument(ctx).trim().toLowerCase();
+    if (arg === "help" || arg === "-h" || arg === "--help") {
+      const helpText = [
+        "TeleCode updater commands:",
+        "/update or /update check - check TeleCode and provider versions",
+        "/update apply - fast-forward TeleCode from git and rebuild (rolls back on failure)",
+        "/update providers - update Codex, Claude, and Antigravity binaries/SDKs and rebuild",
+        "/update all - update TeleCode and provider binaries/SDKs",
+      ].join("\n");
+      await safeReply(ctx, escapeHTML(helpText), { fallbackText: helpText });
+      return;
+    }
+
+    const mode = !arg || arg === "check" || arg === "status"
+      ? "check"
+      : arg === "apply" || arg === "telecode"
+        ? "apply"
+        : arg === "providers" || arg === "provider" || arg === "binaries"
+          ? "providers"
+          : arg === "all"
+            ? "all"
+            : undefined;
+
+    if (!mode) {
+      const usage = "Usage: /update [check|apply|providers|all]";
+      await safeReply(ctx, escapeHTML(usage), { fallbackText: usage });
+      return;
+    }
+
+    if (mode === "check") {
+      await safeReply(ctx, escapeHTML("Checking TeleCode and provider versions..."), {
+        fallbackText: "Checking TeleCode and provider versions...",
+      });
+      try {
+        const report = await checkForUpdates({ ...updaterBaseOptions(), includeProviders: true });
+        const text = formatUpdateCheckReport(report, {
+          autoUpdateMode: config.autoUpdateMode ?? "off",
+          restartConfigured: Boolean(config.restartCommand?.trim()),
+        });
+        await safeReply(ctx, escapeHTML(text), { fallbackText: text });
+      } catch (error) {
+        const message = `Update check failed: ${friendlyErrorText(error)}`;
+        await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+      }
+      return;
+    }
+
+    if (updateInProgress) {
+      const message = "An update is already running. Wait for it to finish.";
+      await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+      return;
+    }
+
+    if (hasActiveWorkAcrossAllLanes()) {
+      const message = "Cannot apply updates while another turn or queued prompt is active. Wait for active work to finish, or /stop it first.";
+      await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+      return;
+    }
+
+    const startNote = mode === "apply"
+      ? "Applying TeleCode update and rebuilding..."
+      : mode === "providers"
+        ? "Updating provider binaries and SDKs and rebuilding TeleCode..."
+        : "Applying TeleCode and provider updates...";
+    await safeReply(ctx, escapeHTML(startNote), { fallbackText: startNote });
+
+    updateInProgress = true;
+    try {
+      const sections: string[] = [];
+      let restartNeeded = false;
+      let stoppedEarly = false;
+
+      if (mode === "apply" || mode === "all") {
+        const telecodeResult = await applyTeleCodeUpdate(updaterBaseOptions());
+        sections.push(telecodeResult.message);
+        if (telecodeResult.commits.length > 0) {
+          sections.push(telecodeResult.commits.slice(0, 8).map((line) => `- ${line}`).join("\n"));
+        }
+        if (telecodeResult.restartNeeded) {
+          restartNeeded = true;
+        }
+        if (telecodeResult.status === "blocked" || telecodeResult.status === "failed" || telecodeResult.status === "rolled-back") {
+          stoppedEarly = true;
+        }
+      }
+
+      if ((mode === "providers" || mode === "all") && !stoppedEarly) {
+        const providerResult = await applyProviderUpdates(updaterBaseOptions());
+        sections.push(formatProviderUpdateResult(providerResult));
+        if (providerResult.restartNeeded) {
+          restartNeeded = true;
+        }
+      }
+
+      if (restartNeeded) {
+        const restart = await triggerConfiguredRestart(config.restartCommand, {
+          cwd: updaterBaseOptions().repoDir,
+          onExit: options.onRestartExit ?? (async () => {
+            await disposeProviderSessions();
+            registry.disposeAll();
+          }),
+        });
+        sections.push(restart.detail);
+      }
+
+      const finalText = sections.filter(Boolean).join("\n\n");
+      await safeReply(ctx, escapeHTML(finalText), { fallbackText: finalText });
+    } catch (error) {
+      const message = `Update failed: ${friendlyErrorText(error)}`;
+      await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+    } finally {
+      updateInProgress = false;
+    }
+  });
+
   bot.command("saxo_approve", async (ctx) => {
     if (ctx.chat.type !== "private" || !ctx.from) {
       await safeReply(ctx, escapeHTML("Saxo approvals are accepted only in Anthony's allowlisted private chat."), {
@@ -10671,6 +10977,7 @@ export async function registerCommands(bot: Bot<Context>): Promise<void> {
     { command: "start", description: "Welcome & status" },
     { command: "help", description: "Command reference" },
     { command: "health", description: "Bot health summary" },
+    { command: "update", description: "Check or apply TeleCode and provider updates" },
     { command: "saxo_approve", description: "Approve one frozen Saxo SIM draft" },
     { command: "claude", description: "Switch this context to Claude Code" },
     { command: "hermes", description: "Switch this context to Hermes" },

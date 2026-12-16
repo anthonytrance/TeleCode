@@ -319,6 +319,36 @@ TeleCode/
 └── tsconfig.json / vitest.config.ts
 ```
 
+## Updates
+
+TeleCode ships with a shared updater available both from the terminal and directly from Telegram (owner-only).
+
+### From Telegram
+
+- `/update` or `/update check` checks whether new commits are waiting on your tracked git branch and compares installed vs latest Codex, Claude, and Antigravity SDK/CLI versions.
+- `/update apply` refuses dirty working trees and active turns, fast-forwards TeleCode from git, installs changed dependencies, rebuilds TypeScript, and rolls back automatically if the build fails.
+- `/update providers` updates the bundled Codex and Claude SDKs (and any installed native Claude, global Codex, or Antigravity CLIs), rebuilds TeleCode, and rolls back `package.json` / `package-lock.json` if the build fails.
+- `/update all` updates TeleCode and then updates provider binaries/SDKs.
+
+### From the terminal
+
+```bash
+npm run update -- --check       # read-only status check
+npm run update                  # fast-forward TeleCode and rebuild
+npm run update -- --providers   # update provider SDKs/CLIs and rebuild
+npm run update -- --all --test  # update both and run the test suite before accepting
+npm run update -- --restart     # also run TELECODE_RESTART_CMD if an update landed
+```
+
+### Opt-in automatic updates
+
+Automatic updates are disabled by default (`TELECODE_AUTO_UPDATE=off`). Users who want them can set:
+
+- `TELECODE_AUTO_UPDATE=notify` to receive a single Telegram notice whenever new commits land on `main` (without repeating the same commit).
+- `TELECODE_AUTO_UPDATE=apply` to apply TeleCode git updates automatically when all lanes are completely idle (no active, queued, or background turns). Provider SDK/CLI upgrades stay manual so upstream breaking changes are never installed unattended.
+- `TELECODE_AUTO_UPDATE_INTERVAL_MINUTES=360` to control the check interval (minimum 5 minutes).
+- `TELECODE_RESTART_CMD=exit` when running under systemd, pm2, or Docker (`restart: always`), or set it to your host's restart script command. When unset, updates still build cleanly and TeleCode tells you to restart manually.
+
 ## Docker
 
 ```bash

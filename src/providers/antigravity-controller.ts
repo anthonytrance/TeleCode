@@ -36,7 +36,7 @@ interface Hooks {
 }
 type Pending = { record: AgentSessionRecord; ctx: Context; choices: AgentPermissionChoice[] };
 type Input = { ctx: Context; input: AgentPromptInput };
-const SHARED = new Set(["provider", "codex", "claude", "hermes", "sessions", "switch", "use", "prev", "previous", "next", "sessionorder", "find", "search", "jobs", "alljobs", "replay", "health", "saxo_approve", "reactions", "typing", "voice", "verbosity", "velocity", "progress"]);
+const SHARED = new Set(["provider", "codex", "claude", "hermes", "sessions", "switch", "use", "prev", "previous", "next", "sessionorder", "find", "search", "jobs", "alljobs", "replay", "health", "update", "saxo_approve", "reactions", "typing", "voice", "verbosity", "velocity", "progress"]);
 
 /** Interactive transport controls live here; the Antigravity CLI owns the agent loop. */
 export class AntigravityController {
@@ -75,6 +75,9 @@ export class AntigravityController {
       }
       this.scheduleDelivery(id, () => this.event(ctx, record, event));
     };
+  }
+  hasActiveWork(): boolean {
+    return this.active.size > 0 || [...this.queued.values()].some((items) => items.length > 0);
   }
   private async retireIfIdle(record: AgentSessionRecord): Promise<void> {
     if (!this.foreground(record) && !this.active.has(record.id) && !this.queued.get(record.id)?.length && !this.hooks.adapter.hasBackgroundTasks(record.id)) {

@@ -14,6 +14,8 @@ import {
   type CodexSandboxMode,
 } from "./codex-launch.js";
 
+import type { AutoUpdateMode } from "./updater.js";
+
 export type ToolVerbosity = "all" | "summary" | "errors-only" | "none";
 export type ProgressDelivery = "none" | "messages" | "edit";
 export type CodexBackend = "sdk" | "app-server";
@@ -75,6 +77,16 @@ export interface TeleCodeConfig {
   claudeMaxParallelTurns?: number;
   /** The same cap for Codex turns; each background Codex turn keeps its own app server. */
   codexMaxParallelTurns?: number;
+  /** Opt-in automatic update policy: off (default), notify, or apply (TeleCode git updates only when idle). */
+  autoUpdateMode?: AutoUpdateMode;
+  /** Minutes between automatic update checks (default 360 = 6 hours). */
+  autoUpdateIntervalMinutes?: number;
+  /** Optional git remote name for TeleCode updates (defaults to tracked upstream or origin). */
+  updateRemote?: string;
+  /** Optional git branch name for TeleCode updates (defaults to tracked upstream or main). */
+  updateBranch?: string;
+  /** Optional command to restart TeleCode after updates, or "exit" for systemd/pm2/Docker supervisors. */
+  restartCommand?: string;
 }
 
 export function loadConfig(): TeleCodeConfig {
@@ -181,6 +193,18 @@ export function loadConfig(): TeleCodeConfig {
   if (rawClaudeBackend !== "pty" && rawClaudeBackend !== "sdk") {
     throw new Error(`CLAUDE_BACKEND must be "pty" or "sdk", got: ${rawClaudeBackend}`);
   }
+  const autoUpdateMode = parseAutoUpdateMode(optionalString(process.env.TELECODE_AUTO_UPDATE));
+  const autoUpdateIntervalMinutes = Math.max(
+    5,
+    parsePositiveIntegerEnv(
+      optionalString(process.env.TELECODE_AUTO_UPDATE_INTERVAL_MINUTES),
+      360,
+      "TELECODE_AUTO_UPDATE_INTERVAL_MINUTES",
+    ),
+  );
+  const updateRemote = optionalString(process.env.TELECODE_UPDATE_REMOTE);
+  const updateBranch = optionalString(process.env.TELECODE_UPDATE_BRANCH);
+  const restartCommand = optionalString(process.env.TELECODE_RESTART_CMD);
 
   return {
     telegramBotToken,
@@ -222,6 +246,11 @@ export function loadConfig(): TeleCodeConfig {
     claudeBackend: rawClaudeBackend,
     claudeMaxParallelTurns,
     codexMaxParallelTurns,
+    autoUpdateMode,
+    autoUpdateIntervalMinutes,
+    updateRemote,
+    updateBranch,
+    restartCommand,
   };
 }
 
@@ -575,4 +604,28 @@ function parseDefaultLaunchProfileId(
   }
 
   return profile.id;
+}
+
+function parseAutoUpdateMode(raw: string | undefined): AutoUpdateMode {
+  if (!raw) {
+    return "off";
+  }
+  switch (raw.trim().toLowerCase()) {
+    case "off":
+    case "false":
+    case "0":
+    case "disabled":
+      return "off";
+    case "notify":
+    case "check":
+      return "notify";
+    case "apply":
+    case "auto":
+      return "apply";
+    default:
+      console.warn(
+        `Invalid TELECODE_AUTO_UPDATE value: "${raw}". Expected one of: off, notify, apply. Falling back to "off".`,
+      );
+      return "off";
+  }
 }
