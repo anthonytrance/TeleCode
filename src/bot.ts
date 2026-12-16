@@ -1425,12 +1425,28 @@ export function createBot(config: TeleCodeConfig, registry: SessionRegistry, opt
     },
   ): AgentSessionRecord => {
     agentSessions.ensureLane(contextKey, { defaultProvider: provider });
-    const existing = agentSessions.listLaneSessions(contextKey).find((session) => {
-      if (session.provider !== provider) {
-        return false;
+    const laneSessions = agentSessions.listLaneSessions(contextKey);
+    const selectedSessionId = agentSessions.getLane(contextKey)?.selectedSessionId;
+    let existing: AgentSessionRecord | undefined;
+    if (options.providerSessionId) {
+      const matching = laneSessions.filter(
+        (session) => session.provider === provider && session.providerSessionId === options.providerSessionId,
+      );
+      existing = matching.find((session) => session.id === selectedSessionId) ?? matching[0];
+      if (!existing && selectedSessionId) {
+        const selectedPlaceholder = laneSessions.find(
+          (session) => session.id === selectedSessionId && session.provider === provider && !session.providerSessionId,
+        );
+        if (selectedPlaceholder) {
+          existing = agentSessions.updateProviderSessionId(selectedPlaceholder.id, options.providerSessionId);
+        }
       }
-      return options.providerSessionId ? session.providerSessionId === options.providerSessionId : true;
-    });
+    } else {
+      const unstarted = laneSessions.filter(
+        (session) => session.provider === provider && !session.providerSessionId,
+      );
+      existing = unstarted.find((session) => session.id === selectedSessionId) ?? unstarted[0];
+    }
 
     if (existing) {
       let next = existing;
@@ -4880,9 +4896,12 @@ ${message}`,
     }
 
     const info = codexSession.getInfo();
+    if (!info.threadId && !select) {
+      return undefined;
+    }
     return ensureAgentSessionRecord(contextKey, "codex", {
       workspace: info.workspace,
-      displayName: resolveCodexSessionDisplayName(info.threadId, "Codex"),
+      displayName: info.threadId ? resolveCodexSessionDisplayName(info.threadId, "Codex") : "New Codex session",
       providerSessionId: info.threadId ?? undefined,
       select,
       metadata: {
@@ -4937,6 +4956,16 @@ ${message}`,
       if (session.provider === "codex" && session.providerSessionId && spawnedCodexThreadIds.has(session.providerSessionId)) {
         continue;
       }
+      // Abandoned unstarted placeholders stay visible only while currently selected
+      // so leaving /new before sending a turn does not steal /use 1 from real chats.
+      if (
+        (session.provider === "codex" || session.provider === "claude") &&
+        !session.providerSessionId &&
+        session.status !== "running" &&
+        session.id !== selectedSessionId
+      ) {
+        continue;
+      }
       let sessionForPick = session;
       if (session.provider === "claude" && session.providerSessionId) {
         const transcript = claudeTranscriptsBySessionId.get(session.providerSessionId);
@@ -4971,7 +5000,11 @@ ${message}`,
       } else if (session.provider === "antigravity") {
         pick = { ...pick, ...antigravity.sessionDates(session) };
       }
-      picksByKey.set(providerSessionPickKey(pick), pick);
+      const pickKey = providerSessionPickKey(pick);
+      const existingPick = picksByKey.get(pickKey);
+      if (!existingPick || providerSessionPickAgentId(pick) === selectedSessionId) {
+        picksByKey.set(pickKey, pick);
+      }
     }
     if (repairedClaudeTitle) {
       persistAgentSessionState();
@@ -5015,7 +5048,7 @@ ${message}`,
     }
 
     const order = agentSessions.getSessionOrder(contextKey);
-    return [...picksByKey.values()]
+    const sorted = [...picksByKey.values()]
       .sort((left, right) => {
         if (order === "created") {
           return right.createdAt - left.createdAt || providerSessionPickKey(left).localeCompare(providerSessionPickKey(right));
@@ -5025,8 +5058,15 @@ ${message}`,
         return selectedDelta || recordedDelta ||
           (right.lastSelectedAt ?? right.updatedAt) - (left.lastSelectedAt ?? left.updatedAt) ||
           providerSessionPickKey(left).localeCompare(providerSessionPickKey(right));
-      })
-      .slice(0, limit);
+      });
+    const limited = sorted.slice(0, limit);
+    if (selectedSessionId && !limited.some((pick) => providerSessionPickAgentId(pick) === selectedSessionId)) {
+      const selectedPick = sorted.find((pick) => providerSessionPickAgentId(pick) === selectedSessionId);
+      if (selectedPick) {
+        return [selectedPick, ...limited.slice(0, Math.max(0, limit - 1))];
+      }
+    }
+    return limited;
   };
 
   const sessionSelectionPicks = (contextKey: TelegramContextKey, selection: string): ProviderSessionPick[] => {
@@ -5035,6 +5075,9 @@ ${message}`,
       : [];
     if (/^\d+$/.test(selection.trim()) && pendingAgentSessionPickSources.get(contextKey) === "search") {
       return searchPicks;
+    }
+    if (isProviderForeground(contextKey, "codex")) {
+      mirrorCurrentCodexAgentSession(contextKey, true);
     }
     const picks = buildRecentProviderSessionPicks(contextKey, MAX_PROVIDER_SESSION_LIST_LIMIT);
     const keys = new Set(picks.map(providerSessionPickKey));
@@ -5778,6 +5821,7 @@ ${message}`,
       if (fresh || path.resolve(session.getCurrentWorkspace()) !== path.resolve(home)) {
         session.prepareNewThread(home);
         updateSessionMetadata(lane, session);
+        mirrorCurrentCodexAgentSession(lane, true);
       }
     }
     if (switching || fresh) {
@@ -6228,7 +6272,7 @@ ${message}`,
       const info = codexSession.getInfo();
       const record = ensureAgentSessionRecord(contextKey, "codex", {
         workspace: info.workspace,
-        displayName: "Codex",
+        displayName: info.threadId ? resolveCodexSessionDisplayName(info.threadId, "Codex") : "New Codex session",
         providerSessionId: info.threadId ?? undefined,
         select: true,
         metadata: {
@@ -6540,6 +6584,7 @@ ${message}`,
       const info = session.prepareNewThread(workspace);
       updateSessionMetadata(contextKey, session);
       registry.setActiveProvider(contextKey, "codex");
+      mirrorCurrentCodexAgentSession(contextKey, true);
       clearSessionSelectionState(contextKey);
       const label = isTopicContext(contextKey)
         ? "New Codex session ready for this topic. The thread will initialize with your next message."
@@ -9864,7 +9909,7 @@ ${message}`,
     }
   });
 
-  bot.callbackQuery(/^effort_(minimal|low|medium|high|xhigh|max|ultra)$/, async (ctx) => {
+  bot.callbackQuery(/^effort_(minimal|low|medium|high|xhigh|max|ultra|persistent)$/, async (ctx) => {
     const chatId = ctx.chat?.id;
     const messageId = ctx.callbackQuery.message?.message_id;
     const effort = ctx.match?.[1] as CodexReasoningEffort | undefined;
@@ -11636,12 +11681,14 @@ export function resolveModelSlug(raw: string, models: Array<{ slug: string; disp
     codex62sol: "gpt-6.2-sol",
     "62sol": "gpt-6.2-sol",
     sol: "gpt-6.1-sol",
-    codexastra: "gpt-6.2-astra",
+    codexastra: "gpt-6.3-astra",
     codex6astra: "gpt-6-astra",
     "6astra": "gpt-6-astra",
     codex62astra: "gpt-6.2-astra",
     "62astra": "gpt-6.2-astra",
-    astra: "gpt-6.2-astra",
+    codex63astra: "gpt-6.3-astra",
+    "63astra": "gpt-6.3-astra",
+    astra: "gpt-6.3-astra",
   };
   const aliased = aliases[normalized];
   if (aliased && models.some((model) => model.slug === aliased)) {
@@ -12060,10 +12107,10 @@ function shouldReplaceSessionDisplayName(
   if (lower === provider.toLowerCase()) {
     return true;
   }
-  if (provider === "codex" && lower === "codex") {
+  if (provider === "codex" && (lower === "codex" || lower === "new codex session")) {
     return true;
   }
-  if (provider === "claude" && (lower === "claude code" || lower.startsWith("telecode "))) {
+  if (provider === "claude" && (lower === "claude code" || lower === "new claude session" || lower.startsWith("telecode "))) {
     return true;
   }
 
@@ -12146,20 +12193,24 @@ function formatUnifiedSessionLine(index: number, session: AgentSessionRecord, se
 }
 
 function formatProviderSessionPickLine(index: number | "current", pick: ProviderSessionPick, selectedSessionId?: string, order?: "used" | "created"): string {
-  const selected = selectedSessionId && providerSessionPickAgentId(pick) === selectedSessionId ? ", selected" : "";
+  const isCurrent = index === "current";
+  const selected = !isCurrent && selectedSessionId && providerSessionPickAgentId(pick) === selectedSessionId ? ", selected" : "";
   const running = pick.status === "running" ? ", running" : "";
   const old = pick.kind === "agent" ? "" : ", old";
   const title = trimLine(pick.title || "(untitled)", 82);
   const workspace = getWorkspaceShortName(pick.workspace);
+  const isUnstarted = pick.kind === "agent" && !pick.providerSessionId && pick.status !== "running";
   const timestamp = order === "created" ? pick.createdAt : order === "used" ? pick.lastSelectedAt ?? pick.updatedAt : pick.updatedAt;
   const calendar = (value: number): string => value > 0 && Number.isFinite(value)
     ? new Date(value).toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })
     : "unknown";
   const age = timestamp > 0 && Number.isFinite(timestamp) ? ` (${formatRelativeTime(new Date(timestamp))})` : "";
-  const dates = order === "created" ? `started ${calendar(timestamp)}${age}`
-    : order === "used" ? `${pick.lastSelectedAt !== undefined ? "last selected" : pick.kind === "hermes-session" ? "started" : "last message"} ${calendar(timestamp)}${age}`
-      : `started ${calendar(pick.createdAt)}, last message ${calendar(pick.updatedAt)}${age}`;
-  return `${index}. ${formatProviderDisplayName(pick.provider)}${selected}${running}${old}, ${dates}, ${workspace}: ${title}`;
+  const dates = isUnstarted ? "not started yet"
+    : order === "created" ? `started ${calendar(timestamp)}${age}`
+      : order === "used" ? `${pick.lastSelectedAt !== undefined ? "last selected" : pick.kind === "hermes-session" ? "started" : "last message"} ${calendar(timestamp)}${age}`
+        : `started ${calendar(pick.createdAt)}, last message ${calendar(pick.updatedAt)}${age}`;
+  const prefix = isCurrent ? "Current:" : `${index}.`;
+  return `${prefix} ${formatProviderDisplayName(pick.provider)}${selected}${running}${old}, ${dates}, ${workspace}: ${title}`;
 }
 
 function formatProviderSessionSelectionMessage(session: AgentSessionRecord, listNumber?: number): string {

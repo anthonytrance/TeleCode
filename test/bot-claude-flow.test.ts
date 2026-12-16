@@ -648,7 +648,7 @@ describe("Claude bot flow", () => {
       await bot.channels.dispatch(bot, port, "/sessions");
       const list = output.at(-1)!;
       expect(list).toContain("Recent provider sessions");
-      const lines = list.split("\n").filter((line) => /^(?:\d+|current)\./.test(line));
+      const lines = list.split("\n").filter((line) => /^(?:\d+\.|Current:)/.test(line));
       expect(lines.length).toBe(3);
       expect(lines.every((line) => /Hermes|Claude/i.test(line))).toBe(true);
       expect(list).not.toContain("native-default");
@@ -2611,9 +2611,9 @@ describe("Claude bot flow", () => {
       const originalNumber = lines.find((line) =>
         /^\d+\. Claude/u.test(line) && !line.includes(", selected") && !line.includes(", old"),
       )?.match(/^(\d+)\./u)?.[1];
-      const forkLine = lines.find((line) => /^current\. Claude, selected/u.test(line)) ?? "";
+      const forkLine = lines.find((line) => /^Current: Claude/u.test(line)) ?? "";
       expect(originalNumber).toBeDefined();
-      expect(forkLine).toContain("current.");
+      expect(forkLine).toContain("Current:");
       expect(forkLine).toContain(", running");
       return { originalNumber: originalNumber!, forkSessionId };
     };

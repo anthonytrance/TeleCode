@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { resolveModelSlug } from "../src/bot.js";
 
 const models = [
+  { slug: "gpt-6.3-astra", displayName: "GPT-6.3-Astra" },
   { slug: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" },
   { slug: "gpt-6.2-astra", displayName: "GPT-6.2-Astra" },
   { slug: "gpt-6.1-terra", displayName: "GPT-6.1 Terra" },
@@ -24,7 +25,11 @@ describe("native model aliases", () => {
     expect(resolveModelSlug(alias, models)).toBe("gpt-6.2-sol");
   });
 
-  it.each(["astra", "codexastra", "62astra", "codex62astra", "gpt-6.2-astra"])("maps %s to GPT-6.2 Astra", (alias) => {
+  it.each(["astra", "codexastra", "63astra", "codex63astra", "gpt-6.3-astra"])("maps %s to GPT-6.3 Astra", (alias) => {
+    expect(resolveModelSlug(alias, models)).toBe("gpt-6.3-astra");
+  });
+
+  it.each(["62astra", "codex62astra", "gpt-6.2-astra"])("keeps explicit GPT-6.2 Astra aliases on GPT-6.2 Astra", (alias) => {
     expect(resolveModelSlug(alias, models)).toBe("gpt-6.2-astra");
   });
 
@@ -37,8 +42,8 @@ describe("native model aliases", () => {
   });
 
   it("does not claim aliases are available when their target is absent", () => {
-    const olderModels = models.filter((model) => !/^gpt-6\.[12]-/.test(model.slug));
-    for (const alias of ["codexsol", "codexastra", "codexterra", "62sol", "62astra", "61terra"]) {
+    const olderModels = models.filter((model) => !/^gpt-6\.[123]-/.test(model.slug));
+    for (const alias of ["codexsol", "codexastra", "codexterra", "62sol", "62astra", "63astra", "61terra"]) {
       expect(resolveModelSlug(alias, olderModels)).toBeNull();
     }
   });

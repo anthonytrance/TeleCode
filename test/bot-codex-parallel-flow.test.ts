@@ -450,7 +450,7 @@ describe("background Codex turns", () => {
     await createThreeIdleSessions(bot, sent);
     await bot.handleUpdate(textUpdate(20, "/sessions"));
     const list = sent.at(-1)!;
-    expect(list).toContain("current. Codex, selected");
+    expect(list).toContain("Current: Codex");
     expect(list.split("\n").filter((line) => /^\d+\./.test(line))).toHaveLength(2);
     await bot.handleUpdate(textUpdate(21, "use current"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-3");
@@ -459,6 +459,50 @@ describe("background Codex turns", () => {
     await bot.handleUpdate(textUpdate(23, "use 1"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-3");
     expect(runtimes.flatMap((runtime) => runtime.prompts)).toHaveLength(3);
+  });
+
+  it("tracks unstarted /new codex as Current so /use 1 returns to the session just left and hides abandoned placeholders", async () => {
+    const { bot, sent, registry } = createHarness();
+    await createThreeIdleSessions(bot, sent);
+    codexThreads.set("thread-1", threadRecord("thread-1", "First chat", 1000, 1000));
+    codexThreads.set("thread-2", threadRecord("thread-2", "Second chat", 2000, 2000));
+    codexThreads.set("thread-3", threadRecord("thread-3", "Third chat", 3000, 3000));
+
+    // Direct /use 1 right after /new codex (without listing /sessions first) must return to thread-3, not thread-2.
+    await bot.handleUpdate(textUpdate(20, "/new codex"));
+    expect(registry.get("123")?.getInfo().threadId).toBeNull();
+    await bot.handleUpdate(textUpdate(21, "/use 1"));
+    expect(registry.get("123")?.getInfo().threadId).toBe("thread-3");
+
+    // While on an unstarted /new codex, /sessions labels it Current and puts thread-3 at 1.
+    await bot.handleUpdate(textUpdate(22, "/new codex"));
+    await bot.handleUpdate(textUpdate(23, "/sessions"));
+    const whileUnstarted = sent.at(-1)!.split("\n");
+    expect(whileUnstarted[0]).toContain("Selected: current, Codex.");
+    expect(whileUnstarted.find((line) => line.startsWith("Current:"))).toContain("not started yet");
+    expect(whileUnstarted.find((line) => line.startsWith("Current:"))).toContain("New Codex session");
+    expect(whileUnstarted.find((line) => line.startsWith("1."))).toContain("Third chat");
+    expect(whileUnstarted.find((line) => line.startsWith("2."))).toContain("Second chat");
+
+    // Returning to thread-3 drops the abandoned unstarted placeholder from numbered slots.
+    await bot.handleUpdate(textUpdate(24, "/use 1"));
+    expect(registry.get("123")?.getInfo().threadId).toBe("thread-3");
+    await bot.handleUpdate(textUpdate(25, "/sessions"));
+    const afterReturn = sent.at(-1)!.split("\n");
+    expect(afterReturn.find((line) => line.startsWith("Current:"))).toContain("Third chat");
+    expect(afterReturn.find((line) => line.startsWith("1."))).toContain("Second chat");
+    expect(afterReturn.some((line) => line.includes("not started yet"))).toBe(false);
+
+    // Sending a turn in an unstarted /new codex binds the real thread ID cleanly without orphans.
+    await bot.handleUpdate(textUpdate(26, "/new codex"));
+    await bot.handleUpdate(textUpdate(27, "quick four"));
+    await waitFor(() => sent.includes("FINAL quick four"));
+    codexThreads.set("thread-4", threadRecord("thread-4", "Fourth chat", 4000, 4000));
+    await bot.handleUpdate(textUpdate(28, "/sessions"));
+    const afterFourth = sent.at(-1)!.split("\n");
+    expect(afterFourth.find((line) => line.startsWith("Current:"))).toContain("Fourth chat");
+    expect(afterFourth.find((line) => line.startsWith("1."))).toContain("Third chat");
+    expect(afterFourth.some((line) => line.includes("not started yet"))).toBe(false);
   });
 
   it("uses canonical creation dates and navigates older and newer without reshuffling", async () => {
@@ -479,7 +523,7 @@ describe("background Codex turns", () => {
     await bot.handleUpdate(textUpdate(25, "/sessions"));
     const lines = sent.at(-1)!.split("\n");
     expect(lines.find((line) => line.startsWith("1."))).toContain("Newest");
-    expect(lines.find((line) => line.startsWith("current."))).toContain("selected");
+    expect(lines.find((line) => line.startsWith("Current:"))).toContain("Middle");
     expect(lines.find((line) => line.startsWith("2."))).toContain("Oldest");
     await bot.handleUpdate(textUpdate(26, "/switch 2"));
     expect(registry.get("123")?.getInfo().threadId).toBe("thread-1");

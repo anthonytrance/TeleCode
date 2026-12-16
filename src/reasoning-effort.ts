@@ -6,6 +6,7 @@ export const CODEX_REASONING_EFFORTS = [
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ] as const;
 
 export type CodexReasoningEffort = (typeof CODEX_REASONING_EFFORTS)[number];
@@ -31,6 +32,8 @@ export function isCodexReasoningEffort(value: unknown): value is CodexReasoningE
  * limited to levels confirmed for the exact native model.
  */
 const NATIVE_REQUIRED_REASONING_EFFORTS: Readonly<Record<string, readonly CodexReasoningEffort[]>> = {
+  "gpt-6.3-astra": ["max", "ultra", "persistent"],
+  "gpt-6.2-astra": ["max", "ultra"],
   "gpt-6.1-sol": ["max"],
   "gpt-6-astra": ["max", "ultra"],
   "gpt-5.6": ["max"],
@@ -41,12 +44,13 @@ export function addRequiredNativeReasoningEfforts(
   model: string | undefined,
   advertised: readonly CodexReasoningEffort[],
 ): CodexReasoningEffort[] {
-  // GPT-6.1 Sol does not accept the legacy minimal level. A stale shared
-  // catalog can still advertise it after switching models.
-  const result = model?.toLowerCase() === "gpt-6.1-sol"
+  // GPT-6.1 Sol and GPT-6.3 Astra do not accept the legacy minimal level. A stale
+  // shared catalog can still advertise it after switching models.
+  const normalized = model?.toLowerCase();
+  const result = normalized === "gpt-6.1-sol" || normalized === "gpt-6.3-astra"
     ? advertised.filter((effort) => effort !== "minimal")
     : [...advertised];
-  const required = model ? NATIVE_REQUIRED_REASONING_EFFORTS[model.toLowerCase()] ?? [] : [];
+  const required = normalized ? NATIVE_REQUIRED_REASONING_EFFORTS[normalized] ?? [] : [];
   for (const effort of required) {
     if (!result.includes(effort)) {
       result.push(effort);

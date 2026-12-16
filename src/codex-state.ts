@@ -39,6 +39,7 @@ export interface CodexParentThreadRecord extends CodexThreadRecord {
 }
 
 export const FALLBACK_MODELS: CodexModelRecord[] = [
+  { slug: "gpt-6.3-astra", displayName: "GPT-6.3-Astra" },
   { slug: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" },
   { slug: "gpt-6.2-astra", displayName: "GPT-6.2-Astra" },
   { slug: "gpt-6.1-terra", displayName: "GPT-6.1 Terra" },
