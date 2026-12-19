@@ -151,7 +151,10 @@ Everything is text-first and screen-reader friendly: progress, tool activity, pl
 
 | Command | Description |
 |---|---|
-| `/model [number or name]` | Scan the active provider's catalogue and select by its displayed number or model name |
+| `/model [number or name]` | Start with the session's `Model: X. Reasoning: Y.` line, then list choices; select by number or name. On Hermes the list is the config's short names (`model_aliases`); `/model list` shows the full catalogue |
+| Switch and start notices | Two short lines everywhere, guests included: which session (`Claude: SESSION NAME.`, `Selected #3 Codex: NAME.` after `/switch`, `/next`, `/prev`; "new session" before it has a name), then `Model: X. Reasoning: Y.` New-session and `/new everyone` notices carry the same model line |
+| `/model everyone [name [effort]]` | Owner, on an external Hermes agent with a `defaults` helper (the social agent): show or set the model and reasoning level every session uses, existing ones included |
+| `/new everyone` | Owner, on such an agent: a fresh conversation for every chat that has used it, guests included |
 | `/effort [level]` | Model-supported reasoning effort, including `max` and `ultra` when advertised by the local Codex model catalog |
 | `/backend` | Show or switch the backend: Codex `sdk`/`appserver`, Claude `pty`/`sdk` |
 | `/verbosity <mode>` | Progress delivery for this context: `messages`, `edit`, or `none` |

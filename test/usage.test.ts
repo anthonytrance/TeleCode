@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { mergeLiveAppServerRateLimits, renderUsagePlain, type CodexUsageSnapshot } from "../src/usage.js";
+import {
+  getAvailableCodexResetCredits,
+  mergeLiveAppServerRateLimits,
+  renderUsagePlain,
+  type CodexUsageSnapshot,
+} from "../src/usage.js";
 
 describe("usage rendering", () => {
   it("formats primary and secondary OpenAI limits separately", () => {
@@ -88,5 +93,65 @@ describe("usage rendering", () => {
     const text = renderUsagePlain(snapshot);
     expect(text).toContain("Weekly limit: 12.0% used");
     expect(text).toContain("5-hour limit: 34.0% used");
+  });
+
+  it("extracts full Codex reset credit metadata and orders available credits by earliest expiry", () => {
+    const snapshot = mergeLiveAppServerRateLimits(null, {
+      ordinaryUsageAllowed: false,
+      rateLimits: {
+        primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: 1797950000 },
+        secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: 1797998580 },
+        planType: "plus",
+      },
+      rateLimitResetCredits: {
+        availableCount: 2,
+        credits: [
+          {
+            id: "credit_redeemed",
+            resetType: "codexRateLimits",
+            status: "redeemed",
+            grantedAt: 1795000000,
+            expiresAt: 1796000000,
+            title: "Already used",
+            description: null,
+          },
+          {
+            id: "credit_later",
+            resetType: "codexRateLimits",
+            status: "available",
+            grantedAt: 1795672100,
+            expiresAt: 1799000000,
+            title: "Later reset",
+            description: "Expires later",
+          },
+          {
+            id: "credit_earlier",
+            resetType: "codexRateLimits",
+            status: "available",
+            grantedAt: 1795672071,
+            expiresAt: 1798264071,
+            title: "Full reset (Weekly + 5 hr)",
+            description: "One free rate limit reset.",
+          },
+        ],
+      },
+    });
+
+    expect(snapshot?.ordinaryUsageAllowed).toBe(false);
+    const available = getAvailableCodexResetCredits(snapshot);
+    expect(available.availableCount).toBe(2);
+    expect(available.credits.map((credit) => credit.id)).toEqual(["credit_earlier", "credit_later"]);
+    expect(available.nextCredit).toMatchObject({
+      id: "credit_earlier",
+      resetType: "codexRateLimits",
+      title: "Full reset (Weekly + 5 hr)",
+      description: "One free rate limit reset.",
+    });
+    expect(available.earliestExpiry).toBe(1798264071);
+
+    const rendered = renderUsagePlain(snapshot);
+    expect(rendered).toContain("Full limit resets available: 2");
+    expect(rendered).toContain("Next limit reset: Full reset (Weekly + 5 hr), expires");
+    expect(rendered).toContain("/limit_reset codex");
   });
 });

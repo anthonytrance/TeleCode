@@ -46,6 +46,7 @@ export interface ClaudeSdkTurnOptions {
   quietStatusIntervalMs?: number;
   /** Effective window Claude Code uses when deciding when to auto-compact. */
   autoCompactWindow?: number;
+  effort?: string;
   /**
    * How long to keep the finished query alive after the turn's answer, draining
    * whatever the CLI still emits and forwarding it through onParkedEvent. The
@@ -104,6 +105,7 @@ export interface ClaudeSdkCompactOptions {
   abortController?: AbortController;
   timeoutMs?: number;
   autoCompactWindow?: number;
+  effort?: string;
   onProviderSessionId?: (providerSessionId: string) => void;
   /** Injectable for tests; defaults to the real SDK query(). */
   queryFn?: ClaudeSdkTurnOptions["queryFn"];
@@ -1686,6 +1688,7 @@ function buildSdkQueryOptions(options: {
   forkSession?: boolean;
   abortController?: AbortController;
   autoCompactWindow?: number;
+  effort?: string;
 }): Record<string, unknown> {
   return {
     cwd: options.cwd,
@@ -1700,6 +1703,7 @@ function buildSdkQueryOptions(options: {
     // would compete with this bridge for the same bot token.
     strictMcpConfig: true,
     env: scrubbedEnv(options.autoCompactWindow, options.model, options.cwd),
+    ...(options.effort ? { effort: options.effort } : {}),
     ...(options.resume ? { resume: options.resume } : {}),
     ...(options.forkSession ? { forkSession: true } : {}),
     ...(options.abortController ? { abortController: options.abortController } : {}),

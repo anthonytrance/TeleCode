@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import type { TelegramContextKey } from "./context-key.js";
+import { deliveryLane, type TelegramContextKey } from "./context-key.js";
 import type { ContextMetadata } from "./session-registry.js";
 import type { AgentJobStatus, AgentProviderKind, AgentSessionStatus } from "./providers/types.js";
 
@@ -59,6 +59,7 @@ type IdGenerator = (prefix: string) => string;
 export class AgentSessionManager {
   private readonly lanes = new Map<TelegramContextKey, AgentLaneRecord>();
   private readonly sessions = new Map<string, AgentSessionRecord>();
+  onJobChange?: (job: AgentJobRecord) => void;
   private readonly jobs = new Map<string, AgentJobRecord>();
   private readonly now: Clock;
   private readonly idGenerator: IdGenerator;
@@ -223,6 +224,14 @@ export class AgentSessionManager {
     return session ? cloneSession(session) : undefined;
   }
 
+  listNativeHandles(provider: AgentProviderKind, nativeId: string): AgentSessionRecord[] {
+    const matches: AgentSessionRecord[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.provider === provider && session.providerSessionId === nativeId) matches.push(cloneSession(session));
+    }
+    return matches;
+  }
+
   getSelectedSession(laneKey: TelegramContextKey): AgentSessionRecord | undefined {
     const lane = this.lanes.get(laneKey);
     if (!lane?.selectedSessionId) {
@@ -263,6 +272,7 @@ export class AgentSessionManager {
     session.status = "running";
     session.updatedAt = timestamp;
     this.touchLane(session.laneKey, timestamp);
+    this.onJobChange?.(cloneJob(job));
     return cloneJob(job);
   }
 
@@ -285,6 +295,24 @@ export class AgentSessionManager {
       .sort((left, right) => right.updatedAt - left.updatedAt);
   }
 
+  // Explicit maintenance receipts can outlive a running bridge's last state
+  // flush. Only forget a dedicated worker and its empty legacy placeholder.
+  // Never remove a transcript, a normal chat, or a lane reused for other work.
+  forgetDeletedClaudeWorker(laneKey: string, nativeId: string): boolean {
+    if (!laneKey || deliveryLane(laneKey) === laneKey || !nativeId) return false;
+    const records = [...this.sessions.values()].filter(s => s.laneKey === laneKey);
+    if (records.some(s => s.currentJobId || s.status === "running" || (s.provider === "claude"
+      ? s.providerSessionId !== nativeId || s.status !== "completed"
+      : s.provider !== "codex" || !!s.providerSessionId || s.id !== "legacy-codex-" + shortHash(laneKey)))) return false;
+    const jobs = [...this.jobs.values()].filter(job => job.laneKey === laneKey);
+    if (jobs.some(job => job.status !== "completed" ||
+      !records.some(s => s.id === job.sessionId && s.provider === "claude"))) return false;
+    for (const job of jobs) this.jobs.delete(job.id);
+    for (const s of records) this.sessions.delete(s.id);
+    this.lanes.delete(laneKey);
+    return true;
+  }
+
   /** Jobs cannot survive a bridge process restart. Mark persisted in-flight jobs aborted. */
   abortPersistedJobs(): AgentJobRecord[] {
     const aborted: AgentJobRecord[] = [];
@@ -302,6 +330,8 @@ export class AgentSessionManager {
   ): AgentSessionRecord[] {
     const imported: AgentSessionRecord[] = [];
     for (const context of contexts) {
+      // A coordinator worker without a Codex thread is not a new Codex session.
+      if (deliveryLane(context.contextKey) !== context.contextKey && !context.threadId) continue;
       this.lanes.get(context.contextKey) ?? this.ensureLane(context.contextKey, {
         defaultProvider: options.defaultProvider ?? "codex",
       });
@@ -390,6 +420,7 @@ export class AgentSessionManager {
       session.updatedAt = timestamp;
     }
     this.touchLane(session.laneKey, timestamp);
+    this.onJobChange?.(cloneJob(job));
     return cloneJob(job);
   }
 

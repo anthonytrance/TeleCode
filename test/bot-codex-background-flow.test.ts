@@ -115,6 +115,27 @@ describe("Codex background completion flow", () => {
     expect(sent.filter((text) => text === "CODEX_COMPLETE_FINAL")).toHaveLength(finalCopiesBefore + 2);
   });
 
+  it("keeps steered Codex commentary on voice and delivers questions and the final to text", async () => {
+    const harness = createSteerHarness(tempDir, { commentary: true });
+    const { bot, sent } = harness;
+    const progress: string[] = [];
+    const unsubscribe = bot.voiceSessions!.subscribe("123", () => {}, (_, text) => progress.push(text));
+    try {
+      await bot.handleUpdate(textUpdate(1, "long codex task"));
+      await waitFor(() => harness.prompts.length === 1);
+      const target = bot.voiceSessions!.snapshot("123").running[0];
+      const result = await bot.voiceSessions!.sendOrSteerSession("123", { sessionId: target.id, prompt: "update" });
+      expect(result.action).toBe("steered");
+      harness.releasePrompt();
+      await waitFor(() => sent.some(text => text.includes("CODEX_FINAL")));
+      expect(progress).toHaveLength(2);
+      expect(progress.join(" ")).toContain("CODEX_STATUS");
+      expect(progress.join(" ")).toContain("LEGACY_STATUS");
+      expect(sent.join(" ")).not.toContain("_STATUS");
+      expect(sent.join(" ")).toContain("Which one?");
+    } finally { harness.releasePrompt(); unsubscribe(); await bot.disposeProviders(); }
+  });
+
   it("steers a queued Codex message into the running turn on s", async () => {
     const harness = createSteerHarness(tempDir);
     const { bot, sent, session } = harness;
@@ -147,14 +168,21 @@ describe("Codex background completion flow", () => {
     await bot.handleUpdate(textUpdate(3, "d"));
     await waitFor(() => sent.some((text) => text.includes("Dropped the queued message")));
 
+    // The final message can arrive before artifact handling releases the lane.
+    // Wait for the actual job boundary before testing an idle-chat prompt.
+    let finished = 0;
+    const unsubscribe = bot.voiceSessions!.subscribe("123", () => { finished++; });
     harness.releasePrompt();
-    await waitFor(() => sent.some((text) => text.includes("CODEX_FINAL")));
+    await waitFor(() => finished === 1);
+    expect(sent.some(text => text.includes("CODEX_FINAL"))).toBe(true);
     expect(harness.prompts).toEqual(["long codex task"]);
     expect(session.steer).not.toHaveBeenCalled();
 
     // Nothing queued anymore: a literal d is an ordinary prompt.
     await bot.handleUpdate(textUpdate(4, "d"));
-    await waitFor(() => harness.prompts.includes("d"));
+    await waitFor(() => finished === 2);
+    unsubscribe();
+    expect(harness.prompts).toContain("d");
   });
 
   it("keeps the message queued when the Codex backend cannot steer", async () => {
@@ -241,7 +269,7 @@ interface SteerHarness {
  * A Codex lane whose first turn hangs until released, so a second message lands in
  * the single-slot queue and the s/d affordance has something to act on.
  */
-function createSteerHarness(workspace: string, options: { supportsSteer?: boolean } = {}): SteerHarness {
+function createSteerHarness(workspace: string, options: { supportsSteer?: boolean; commentary?: boolean } = {}): SteerHarness {
   const config = createConfig(workspace);
   const registry = new SessionRegistry(config);
   const prompts: string[] = [];
@@ -276,6 +304,12 @@ function createSteerHarness(workspace: string, options: { supportsSteer?: boolea
       if (!gateUsed) {
         gateUsed = true;
         await promptGate;
+      }
+      if (options.commentary) {
+        callbacks.onTextDelta("CODEX_STATUS", { phase: "commentary" });
+        callbacks.onTextDelta("LEGACY_STATUS");
+        callbacks.onToolStart("read", "step-1");
+        callbacks.onTextDelta("Which one?", { delivery: "async" });
       }
       callbacks.onTextDelta("CODEX_FINAL", { phase: "final_answer" });
       callbacks.onAgentEnd();

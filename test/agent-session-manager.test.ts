@@ -93,6 +93,23 @@ describe("AgentSessionManager", () => {
     expect(manager.listJobs("123")).toEqual([codexJob]);
   });
 
+  it("only forgets an explicitly retired, completed Claude worker, never other chats or active jobs", () => {
+    const manager = createManager();
+    const lane = "123#work-0123456789abcdef0123";
+    const original = manager.createSession("123", "claude", { workspace: "/workspace", providerSessionId: "original" });
+    const worker = manager.createSession(lane, "claude", { workspace: "/workspace", providerSessionId: "extra" });
+    manager.importLegacyContexts([{ contextKey: lane, workspace: "/workspace", threadId: null, updatedAt: 1 }]);
+    expect(manager.listLaneSessions(lane)).toHaveLength(1);
+    const job = manager.startJob(worker.id);
+    expect(manager.forgetDeletedClaudeWorker(lane, "extra")).toBe(false);
+    manager.completeJob(job.id);
+    expect(manager.forgetDeletedClaudeWorker(lane, "other")).toBe(false);
+    expect(manager.forgetDeletedClaudeWorker("123", "original")).toBe(false);
+    expect(manager.forgetDeletedClaudeWorker(lane, "extra")).toBe(true);
+    expect(manager.serialize().sessions.map(s => s.id)).toEqual([original.id]);
+    expect(manager.listJobs(lane)).toEqual([]);
+  });
+
   it("marks jobs and sessions completed together", () => {
     const manager = createManager();
     const session = manager.createSession("123", "codex", { workspace: "/workspace" });

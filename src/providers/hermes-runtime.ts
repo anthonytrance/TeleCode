@@ -7,8 +7,10 @@ import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { tsImport } from "tsx/esm/api";
 import { ModelPicker } from "../model-picker.js";
+import { hermesAliases } from "../session-start.js";
+import { HermesModelNotices } from "./hermes-model-notices.js";
 
-export interface HermesEvent { type: string; session_id?: string; admission_id?: string; seq?: number; replay_epoch?: string; payload?: Record<string, any> }
+export interface HermesEvent { type: string; session_id?: string; admission_id?: string; seq?: number; replay_epoch?: string; replayed?: boolean; payload?: Record<string, any> }
 export interface HermesRpc {
   request<T = any>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
   on(name: string, listener: (...args: any[]) => void): unknown;
@@ -25,7 +27,10 @@ export interface HermesSessionRow { id: string; title: string; source?: string; 
  * (in place of `hermes gateway attach --json`). Such an agent cannot read this
  * account's files: its sessions work under `workspace`, attachments are copied into
  * `inbox` for it, and files for the user are collected from `outbox`. */
-export interface ExternalHermesAgent { attach: string[]; workspace: string; inbox: string; outbox: string }
+export interface ExternalHermesAgent { attach: string[]; workspace: string; inbox: string; outbox: string; defaults?: string[] }
+
+/** The shared model setting of an external agent, as its `defaults` command reports it. */
+export interface HermesSharedModel { alias: string | null; model: string; provider: string; effort?: string; choices?: Array<{ alias: string; model: string; provider?: string; efforts: string[]; effort?: string; fixed: boolean }> }
 
 /** External agents by name, from TELECODE_HERMES_AGENTS or HERMES_HOME/telecode-agents.json. */
 export function externalHermesAgents(): Record<string, ExternalHermesAgent> {
@@ -38,7 +43,11 @@ export function externalHermesAgents(): Record<string, ExternalHermesAgent> {
         value.attach.some((part: unknown) => typeof part !== "string") || folders.some((folder) => typeof folder !== "string" || !path.isAbsolute(folder))) {
       throw new Error(`Invalid external Hermes agent "${name}" in ${file}.`);
     }
-    agents[name] = { attach: value.attach, workspace: path.resolve(value.workspace), inbox: path.resolve(value.inbox), outbox: path.resolve(value.outbox) };
+    if (value.defaults !== undefined && (!Array.isArray(value.defaults) || !value.defaults.length || value.defaults.some((part: unknown) => typeof part !== "string"))) {
+      throw new Error(`Invalid defaults command for external Hermes agent "${name}" in ${file}.`);
+    }
+    agents[name] = { attach: value.attach, workspace: path.resolve(value.workspace), inbox: path.resolve(value.inbox), outbox: path.resolve(value.outbox),
+      ...(value.defaults ? { defaults: value.defaults } : {}) };
   }
   return agents;
 }
@@ -64,10 +73,19 @@ export function discoverHermes(): { home: string; cli: string; sdk: string } | u
 }
 
 export class HermesRuntime {
+  private readonly modelNotices = new HermesModelNotices();
   private readonly modelPicker = new ModelPicker();
   private connection?: Promise<HermesRpc>;
   private readonly attached = new Set<string>();
   private readonly generations = new Map<string, number>();
+  // Turns Hermes runs on its own (a background helper finished, a scheduled wake): their
+  // answers go to whoever watches the session, since no TeleCode prompt is waiting for them.
+  private readonly watchers = new Map<string, (text: string) => void>();
+  private readonly own = new Set<string>();
+  private readonly submitting = new Map<string, number>();
+  private readonly held = new Map<string, HermesEvent[]>();
+  private readonly started = new Set<string>();
+  private readonly delivered = new Set<string>();
   /** `profile` selects a named Hermes agent (`hermes -p NAME`), which has its own
    * gateway, config, skills and tool permissions. Undefined means the default agent. */
   constructor(private readonly factory?: () => Promise<HermesRpc>, readonly profile?: string, private readonly sandbox?: ExternalHermesAgent) {}
@@ -86,7 +104,10 @@ export class HermesRuntime {
     }, () => {});
   }
   private client(): Promise<HermesRpc> {
-    if (!this.connection) this.connection = this.connect().catch((error) => { this.connection = undefined; throw error; });
+    if (!this.connection) this.connection = this.connect().then((client) => {
+      if (typeof client.on === "function") client.on("event", (event: HermesEvent) => this.background(event));
+      return client;
+    }).catch((error) => { this.connection = undefined; throw error; });
     return this.connection;
   }
   private async connect(): Promise<HermesRpc> {
@@ -138,9 +159,45 @@ export class HermesRuntime {
     return client;
   }
 
-  async create(workspace: string, model?: string): Promise<{ id: string; info: Record<string, any> }> {
+  /** Send the answers of turns Hermes starts by itself on session `id` to `onReply`. */
+  watch(id: string, onReply: (text: string) => void): void { this.watchers.set(id, onReply); }
+  unwatch(id: string): void { this.watchers.delete(id); }
+  private remember(set: Set<string>, value: string): void {
+    set.add(value);
+    if (set.size > 500) set.delete(set.values().next().value!);
+  }
+  private background(event: HermesEvent): void {
+    const id = event.session_id, admission = event.admission_id;
+    if (!id || !admission || event.replayed || !this.watchers.has(id) || this.own.has(admission)) return;
+    // A prompt of ours whose receipt is still on its way: decide once we know its admission.
+    if (this.submitting.get(id)) { this.held.set(id, [...(this.held.get(id) ?? []), event]); return; }
+    if (event.type === "message.start") { this.started.add(admission); return; }
+    if (event.type !== "message.complete" || !this.started.delete(admission) || this.delivered.has(admission)) return;
+    this.remember(this.delivered, admission);
+    const payload = event.payload ?? {};
+    const text = typeof payload.text === "string" ? payload.text.trim() : "";
+    if (payload.status && payload.status !== "complete") {
+      this.watchers.get(id)?.(`A follow-up turn Hermes started by itself did not finish: ${String(payload.error || payload.failure_reason || payload.status)}`);
+    } else if (text) this.watchers.get(id)?.(text);
+  }
+  private submitted(id: string, admission?: string): void {
+    if (admission) this.remember(this.own, admission);
+    const left = (this.submitting.get(id) ?? 1) - 1;
+    if (left > 0) { this.submitting.set(id, left); return; }
+    this.submitting.delete(id);
+    const held = this.held.get(id) ?? [];
+    this.held.delete(id);
+    for (const event of held) this.background(event);
+  }
+
+  async create(workspace: string, model?: string, reasoningEffort?: string): Promise<{ id: string; info: Record<string, any> }> {
     const client = await this.client();
-    const result = await client.request("session.create", { cwd: workspace, ...(model ? { model } : {}) });
+    // Hermes' create field is `reasoning`. An external agent's sessions follow its config file,
+    // so the owner's shared model setting (/model everyone) reaches them on their next turn.
+    const result = await client.request("session.create", {
+      cwd: workspace, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoning: reasoningEffort } : {}),
+      ...(this.external() ? { follow_profile_config: true } : {}),
+    });
     if (typeof result.session_id !== "string") throw new Error("Hermes did not return a session ID.");
     this.attached.add(result.session_id);
     return { id: result.session_id, info: result.info ?? {} };
@@ -167,7 +224,8 @@ export class HermesRuntime {
     const client = await this.client(), name = match[1].toLowerCase();
     let arg = match[2]?.trim() ?? "";
     if (name === "model") {
-      if (!arg) {
+      if (/^list$/i.test(arg)) {
+        // Everything Hermes' configured providers offer: hundreds of entries, so only on request.
         const info = await client.request("model.options", { session_id: id, include_unconfigured: false, refresh: true }, 60_000);
         const choices: Array<{ value: string; label: string }> = [];
         for (const provider of Array.isArray(info.providers) ? info.providers : []) {
@@ -183,10 +241,23 @@ export class HermesRuntime {
         }
         this.modelPicker.show(pickerKey, id, choices.map(choice => choice.value));
         return { type: "exec", output: [
-          `Model: ${info.model || "Hermes default"}`, `Provider: ${info.provider || "Hermes default"}`,
           ...choices.map((choice, index) => `${index + 1}. ${choice.label}`),
           ...(!choices.length ? ["Hermes returned no selectable models for its configured providers."] : []),
           "Use /model NUMBER or /model NAME to change this session.",
+        ].join("\n") };
+      }
+      if (!arg) {
+        // Lead with what this session runs on, then the short names only.
+        const now = await this.current(id);
+        const shared = this.external()?.defaults ? await this.shared(["show"]).catch(() => undefined) : undefined;
+        const aliases = await this.aliases();
+        this.modelPicker.show(pickerKey, id, aliases.map((choice) => choice.alias));
+        const same = shared && shared.model === now.model && (!shared.effort || shared.effort === now.effort);
+        return { type: "exec", output: [
+          `Model: ${this.describe(now.model, now.provider)}. Reasoning: ${now.effort || "provider default"}.`,
+          ...(shared ? [same ? "That is the setting for everyone." : `Everyone else uses ${this.describe(shared.model, shared.provider)}, reasoning ${shared.effort || "provider default"}.`] : []),
+          ...aliases.map((choice, index) => `${index + 1}. ${choice.alias}${choice.note ? ` (${choice.note})` : ""}`),
+          `Use /model NUMBER or /model NAME to change this session${shared ? ", or /model everyone NAME for everyone" : ""}. /model list shows every model Hermes can reach.`,
         ].join("\n") };
       }
       arg = this.modelPicker.resolveNumber(pickerKey, id, arg) ?? arg;
@@ -196,7 +267,10 @@ export class HermesRuntime {
         expected_revision: snapshot.revision, expected_generation: snapshot.execution_generation, payload: { model: arg } });
       if (result.status === "confirmation_required") throw new Error(String(result.confirm_message || "Hermes requires confirmation for that model. It has not been changed."));
       if (!result.model) throw new Error("Hermes did not acknowledge the model change.");
-      return { type: "exec", output: `Model ${result.status === "deferred" ? "queued for the next turn" : "set"}: ${result.model}.` };
+      this.modelNotices.reset(id);
+      const after = await this.current(id).catch(() => undefined);
+      await this.aliases().catch(() => []);
+      return { type: "exec", output: `Model ${result.status === "deferred" ? "queued for the next turn" : "set"}: ${this.describe(result.model, after?.provider)}. Reasoning: ${after?.effort || "provider default"}.` };
     }
     if (name === "history") {
       const snapshot = await client.request("session.resume", { session_id: id });
@@ -205,7 +279,124 @@ export class HermesRuntime {
     }
     return client.request("command.dispatch", { session_id: id, name: match[1], arg });
   }
+  /** The owner's `/model everyone [NAME [EFFORT]]`: show or change the model and reasoning level
+   * every session of this external agent uses, guests' included. The agent's config changes, which
+   * sessions that follow it pick up on their next turn; older sessions froze theirs at creation and
+   * are moved one by one. A running turn finishes as it started. */
+  async everyone(argument: string, say: (text: string) => Promise<unknown> = async () => {}): Promise<string> {
+    if (!this.external()?.defaults) throw new Error("/model everyone is for an agent with a shared model setting, such as the social agent. Use /model for this session.");
+    const words = argument.split(/\s+/).filter(Boolean);
+    if (words.length > 2) throw new Error("Usage: /model everyone, or /model everyone NAME, or /model everyone NAME LEVEL.");
+    const setting = (pick: HermesSharedModel) => `${this.describe(pick.model, pick.provider)}, reasoning ${pick.effort || "provider default"}`;
+    if (!words.length) {
+      const now = await this.shared(["show"]);
+      return [`Everyone uses ${setting(now)}.`,
+        `Choices: ${(now.choices ?? []).map((choice) => choice.fixed ? `${choice.alias} (${choice.effort} only)` : choice.alias).join(", ")}.`,
+        "Use /model everyone NAME, optionally followed by a reasoning level."].join("\n");
+    }
+    const target = await this.shared(["set", ...words]);
+    await say(`Everyone now uses ${setting(target)}. Moving the existing sessions...`);
+    const rows = await this.listSessions(200);
+    const moved = await this.moveSessions(rows.map((row) => row.id), target);
+    const title = (id: string) => rows.find((row) => row.id === id)?.title || id.slice(-8);
+    return [`Done. Everyone uses ${setting(target)}.`,
+      `${moved.moved} sessions moved, ${moved.following + moved.unchanged} were already on it.`,
+      ...(moved.stuck.length ? [`${moved.stuck.length} old sessions keep their old model because Hermes no longer has the key they started with. Delete them: ${moved.stuck.map(title).join("; ")}.`] : []),
+      ...(moved.failed.length ? [`${moved.failed.length} failed: ${moved.failed.map(([id, reason]) => `${title(id)} (${reason})`).join("; ")}.`] : []),
+      "A turn running now finishes on its old model."].join("\n");
+  }
+  /** Runs the external agent's `defaults` command: `show`, or `set NAME [LEVEL]`. */
+  private async shared(args: string[]): Promise<HermesSharedModel> {
+    const [command, ...base] = this.external()?.defaults ?? [];
+    if (!command) throw new Error("This agent has no shared model setting.");
+    const { stdout } = await promisify(execFile)(command, [...base, ...args], { windowsHide: true, timeout: 30_000, maxBuffer: 256 * 1024 })
+      .catch((error: any) => { throw new Error(String(error?.stderr || error?.message || "").trim().split(/\r?\n/).pop() || "The model setting could not be changed."); });
+    const result: HermesSharedModel = JSON.parse(stdout.trim());
+    if (result.choices) this.aliasCache = result.choices.map((choice) => ({ alias: choice.alias, model: choice.model, provider: choice.provider,
+      ...(choice.fixed ? { note: `${choice.effort} only` } : {}) }));
+    return result;
+  }
+  private aliasCache?: Array<{ alias: string; model: string; provider?: string; note?: string }>;
+  /** The agent's short model names: its shared setting's choices, or its config's model_aliases. */
+  async aliases(): Promise<Array<{ alias: string; model: string; provider?: string; note?: string }>> {
+    if (this.external()?.defaults) { await this.shared(["show"]).catch(() => undefined); return this.aliasCache ?? []; }
+    if (this.external()) return [];
+    return this.aliasCache = hermesAliases(this.profile);
+  }
+  /** "mistral (mistralai/mistral-5-flash)" when the model has a short name, else the model ID. */
+  describe(model: unknown, provider?: unknown): string {
+    if (typeof model !== "string" || !model) return "provider default";
+    const known = this.aliasCache ?? (this.external() ? [] : (this.aliasCache = hermesAliases(this.profile)));
+    const hit = known.find((choice) => choice.model === model && (!provider || !choice.provider || choice.provider === provider))
+      ?? known.find((choice) => choice.model === model);
+    return hit && hit.alias !== model ? `${hit.alias} (${model})` : model;
+  }
+  /** What a session runs on now. */
+  async current(id: string): Promise<{ model?: string; provider?: string; effort?: string; title?: string }> {
+    const info = (await (await this.client()).request("session.resume", { session_id: id, omit_messages: true }))?.info ?? {};
+    const text = (value: unknown) => typeof value === "string" && value ? value : undefined;
+    return { model: text(info.model), provider: text(info.provider), effort: text(info.reasoning_effort_wire) ?? text(info.reasoning_effort), title: text(info.title) };
+  }
+  /** Put stored sessions on *target*: a model pick plus a session reasoning level for each that does
+   * not follow the config. The owner chose the model, so Hermes' switch warnings (a long chat losing
+   * its prompt cache, cost) are confirmed. A few at a time: each move is several round trips. */
+  async moveSessions(ids: string[], target: HermesSharedModel): Promise<{ moved: number; following: number; unchanged: number; stuck: string[]; failed: Array<[string, string]> }> {
+    const client = await this.client();
+    const out = { moved: 0, following: 0, unchanged: 0, stuck: [] as string[], failed: [] as Array<[string, string]> };
+    const move = async (id: string) => {
+      try {
+        const snapshot = await client.request("session.resume", { session_id: id, omit_messages: true });
+        const info = snapshot.info ?? {};
+        if (info.launch_request?.follow_profile_config === true) { out.following++; return; }
+        const sameModel = info.model === target.model && info.provider === target.provider;
+        const sameEffort = !target.effort || (info.reasoning_effort_wire || info.reasoning_effort) === target.effort;
+        if (sameModel && sameEffort) { out.unchanged++; return; }
+        if (!sameModel) {
+          const pick = { session_id: id, operation: "model", expected_revision: snapshot.revision, expected_generation: snapshot.execution_generation };
+          let result = await client.request("session.mutate", { ...pick, request_id: randomUUID(), payload: { model: target.alias ?? target.model } });
+          if (result.status === "confirmation_required" && typeof result.confirm === "string") {
+            result = await client.request("session.mutate", { ...pick, request_id: randomUUID(), payload: { model: target.alias ?? target.model, confirm: result.confirm } });
+          }
+          if (!result.model) throw new Error(String(result.confirm_message || "model not acknowledged").split("\n")[0]);
+          this.modelNotices.reset(id);
+        }
+        // A session's own level wins over the route's, so set it to the shared one too.
+        if (target.effort) await client.request("command.dispatch", { session_id: id, name: "reasoning", arg: target.effort });
+        out.moved++;
+      } catch (error: any) {
+        const reason = String(error?.message ?? error).split("\n")[0].slice(0, 120);
+        if (/launch_credentials_unavailable/.test(reason)) out.stuck.push(id);
+        else out.failed.push([id, reason]);
+      }
+    };
+    const queue = [...ids];
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => { for (let id; (id = queue.shift());) await move(id); }));
+    return out;
+  }
   async history(id: string): Promise<any> { return (await this.client()).request("session.history", { session_id: id, limit: 12 }); }
+  /** Recent user/assistant text messages from a Hermes session, bounded by a short timeout. */
+  async sessionMessages(id: string, limit = 12, timeoutMs = 4_000): Promise<Array<{ role: "user" | "assistant"; text: string }>> {
+    const client = await this.client();
+    const snapshot = await client.request("session.resume", { session_id: id }, timeoutMs)
+      .catch(() => client.request("session.history", { session_id: id, limit }, timeoutMs));
+    const rows = Array.isArray(snapshot?.messages)
+      ? snapshot.messages
+      : Array.isArray(snapshot?.items)
+        ? snapshot.items
+        : [];
+    const out: Array<{ role: "user" | "assistant"; text: string }> = [];
+    for (const row of rows) {
+      if (row?.role !== "user" && row?.role !== "assistant") continue;
+      const raw = typeof row.text === "string"
+        ? row.text
+        : typeof row.content === "string"
+          ? row.content
+          : "";
+      const text = raw.trim();
+      if (text) out.push({ role: row.role, text });
+    }
+    return out.slice(-Math.max(1, limit));
+  }
   async interrupt(id: string): Promise<void> { await (await this.client()).request("session.interrupt", { session_id: id }); }
 
   async steer(id: string, text: string): Promise<"redirected" | "queued" | "rejected"> {
@@ -241,8 +432,9 @@ export class HermesRuntime {
     return "rejected";
   }
 
-  async prompt(id: string, text: string, emit: (text: string, final: boolean, kind?: "question") => Promise<void>, inputId: string = randomUUID()): Promise<void> {
+  async prompt(id: string, text: string, emit: (text: string, final: boolean, kind?: "question" | "model") => Promise<void>, inputId: string = randomUUID()): Promise<void> {
     const client = await this.client();
+    const modelNotice = this.modelNotices.turn(id);
     let receipt: any, terminal = false, delivery = Promise.resolve(), deltaText = "";
     const early: HermesEvent[] = [], seen = new Set<string>();
     let resolve!: () => void, reject!: (error: unknown) => void;
@@ -256,6 +448,8 @@ export class HermesRuntime {
       if (event.seq !== undefined && seen.has(key)) return;
       if (event.seq !== undefined) seen.add(key);
       const payload = event.payload ?? {};
+      const notice = modelNotice(event);
+      if (notice) delivery = delivery.then(() => emit(notice, false, "model").catch(() => {}));
       if (event.type === "message.delta") {
         const chunk = payload.text !== undefined ? payload.text : payload.delta;
         if (typeof chunk === "string") deltaText += chunk;
@@ -286,16 +480,27 @@ export class HermesRuntime {
     };
     const exited = () => reject(new Error("Hermes connection ended; the turn was not resubmitted."));
     client.on("event", consume); client.on("exit", exited);
-    const timer = setTimeout(() => { reject(new Error("Hermes turn timed out; check its session before retrying.")); void this.interrupt(id).catch(() => {}); }, 20 * 60_000);
-    timer.unref();
+    // Twenty minutes without a single event, not twenty minutes in total: a turn that waits
+    // for a video helper keeps streaming progress and must not be cut off while it works.
+    let timer!: NodeJS.Timeout;
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { reject(new Error("Hermes went silent for 20 minutes; check its session before retrying.")); void this.interrupt(id).catch(() => {}); }, 20 * 60_000);
+      timer.unref();
+    };
+    arm();
+    const alive = (event: HermesEvent) => { if (event.session_id === id && !terminal) arm(); };
+    client.on("event", alive);
     try {
-      receipt = await client.request("prompt.submit", { session_id: id, text, submission_id: inputId });
+      this.submitting.set(id, (this.submitting.get(id) ?? 0) + 1);
+      try { receipt = await client.request("prompt.submit", { session_id: id, text, submission_id: inputId }); }
+      finally { this.submitted(id, typeof receipt?.admission_id === "string" ? receipt.admission_id : undefined); }
       if (typeof receipt?.execution_generation === "number") this.generations.set(id, receipt.execution_generation);
       for (const event of early.splice(0)) consume(event);
       await completion;
     } finally {
       if (typeof receipt?.execution_generation === "number" && this.generations.get(id) === receipt.execution_generation) this.generations.delete(id);
-      clearTimeout(timer); client.off("event", consume); client.off("exit", exited); await delivery;
+      clearTimeout(timer); client.off("event", alive); client.off("event", consume); client.off("exit", exited); await delivery;
     }
   }
 

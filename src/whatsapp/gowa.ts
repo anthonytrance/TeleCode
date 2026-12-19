@@ -5,8 +5,9 @@ import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { DOCUMENT_LIMIT, verifyAttachment, type WhatsAppAttachment } from "./media.js";
 import { localJsonRequest } from "./http.js";
+import type { WhatsAppTransport } from "./transport.js";
 
-export class GowaClient {
+export class GowaClient implements WhatsAppTransport {
   constructor(readonly config: WhatsAppConfig, private readonly fetcher: typeof fetch = fetch, private readonly mediaRoot?: string) { localUrl(config.gowaUrl); }
 
   async request<T = Record<string, unknown>>(route: string, method = "GET", body?: unknown, timeoutMs = 30_000, extraHeaders: Record<string, string> = {}): Promise<T> {

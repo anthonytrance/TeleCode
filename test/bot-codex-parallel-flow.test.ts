@@ -262,6 +262,27 @@ describe("background Codex turns", () => {
     rmSync(workspaceDir, { recursive: true, force: true });
   });
 
+  it("sets a coordinator worker's model and effort without changing the selected runtime", async () => {
+    const { bot, registry } = createHarness();
+    try {
+      await bot.handleUpdate(textUpdate(1, "/new codex"));
+      const active = registry.get("123");
+      const backend = bot.coordinator!["backend"];
+      const bad = await backend.startSession("123", { agent: "codex", model: "nonexistent", prompt: "Do not run" });
+      expect(bad.ok).toBe(false);
+      expect(runtimes.flatMap(r => r.prompts)).toHaveLength(0);
+      const job = await backend.startSession("123", { agent: "codex", model: "gpt-5.5", reasoningEffort: "high", prompt: "quick levels" });
+      expect(job.ok, job.message).toBe(true);
+      expect(job.message).toContain("Model: gpt-5.5. Reasoning: high. Auto-compact:");
+      await waitFor(() => runtimes.some(r => r.prompts.includes("quick levels")));
+      const worker = runtimes.find(r => r.prompts.length)!;
+      expect(worker.setModel).toHaveBeenCalledWith("gpt-5.5");
+      expect(worker.promptEfforts).toEqual(["high"]);
+      expect(registry.get("123")).toBe(active);
+      expect(active?.getInfo().reasoningEffort).not.toBe("high");
+    } finally { await bot.disposeProviders(); registry.disposeAll(); }
+  });
+
   it("selects Codex models by the displayed catalogue number on WhatsApp and Telegram", async () => {
     const { bot, sent, registry } = createHarness();
     const output: string[] = [], port = ownerPort(output);

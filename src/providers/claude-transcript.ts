@@ -1027,6 +1027,79 @@ function normalizeTranscriptSnapshot(snapshot: Set<string> | Map<string, number>
   return result;
 }
 
+export interface ClaudeHistoryMessage {
+  role: "user" | "assistant";
+  text: string;
+}
+
+/** Read recent user/assistant text messages from a Claude Code JSONL transcript on disk. */
+export async function readClaudeTranscriptHistory(
+  sessionId: string,
+  configDirs?: Array<string | undefined>,
+  limit = 10,
+): Promise<ClaudeHistoryMessage[]> {
+  const cleanId = sessionId.trim();
+  if (!cleanId || /[\\/]/.test(cleanId) || cleanId.includes("..")) {
+    return [];
+  }
+  const candidateDirs = [...new Set(
+    [
+      ...(configDirs ?? []),
+      process.env.CLAUDE_CONFIG_DIR,
+      path.join(homedir(), ".claude"),
+    ]
+      .filter((d): d is string => Boolean(d && d.trim()))
+      .map((d) => path.resolve(d.trim())),
+  )];
+
+  let transcriptPath: string | null = null;
+  for (const dir of candidateDirs) {
+    transcriptPath = await findTranscriptOnce(cleanId, dir);
+    if (transcriptPath) break;
+  }
+  if (!transcriptPath) return [];
+
+  let content = "";
+  try {
+    content = readFileSync(transcriptPath, "utf8");
+  } catch {
+    return [];
+  }
+
+  const messages: Array<ClaudeHistoryMessage & { messageId?: string }> = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let entry: JsonObject;
+    try {
+      const parsed = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      entry = parsed as JsonObject;
+    } catch {
+      continue;
+    }
+    const type = asString(entry.type);
+    if (type === "assistant") {
+      const msgObj = asObject(entry.message);
+      const text = extractAssistantText(msgObj).trim();
+      if (!text) continue;
+      const msgId = asString(msgObj?.id) || undefined;
+      const prev = messages.at(-1);
+      if (prev && prev.role === "assistant" && msgId && prev.messageId === msgId) {
+        if (!prev.text.includes(text)) prev.text = `${prev.text}\n${text}`;
+      } else {
+        messages.push({ role: "assistant", text, messageId: msgId });
+      }
+    } else if (type === "user" && entry.isMeta !== true) {
+      const text = extractUserText(entry);
+      if (text) messages.push({ role: "user", text });
+    }
+  }
+
+  const cap = Math.max(1, Math.min(50, Math.floor(limit)));
+  return messages.slice(-cap).map(({ role, text }) => ({ role, text }));
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

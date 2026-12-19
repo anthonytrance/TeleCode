@@ -29,7 +29,7 @@ import type {
 } from "./types.js";
 import { ensureClaudeConfigDir } from "./claude-config-dir.js";
 import { getClaudeCommandSpec, parseClaudeSlashCommand } from "./claude-commands.js";
-import { fetchClaudeUsageReport } from "./claude-usage.js";
+import { fetchClaudeUsageData, type ClaudeUsageData } from "./claude-usage.js";
 import {
   CLAUDE_FULLSCREEN_PROMPT_MARKERS,
   CLAUDE_READY_MARKERS,
@@ -203,6 +203,7 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
       workspace: options.workspace || this.config.claudeWorkspace,
       displayName: options.displayName,
       model: asString(options.metadata?.model) || this.config.claudeDefaultModel,
+      reasoningEffort: asString(options.metadata?.reasoningEffort),
       permissionMode: asPermissionMode(options.metadata?.permissionMode) || this.config.claudePermissionMode,
       status: "idle",
       // Without this the caller's engine choice was dropped here and every new session
@@ -540,6 +541,7 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
       workspace: source.workspace,
       displayName: displayName || `${source.descriptor.displayName ?? "Claude"} (fork)`,
       model: source.model,
+      reasoningEffort: asString(source.descriptor.metadata?.reasoningEffort),
       permissionMode: source.permissionMode,
       status: "idle",
     });
@@ -633,6 +635,7 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
         cwd: runtime.workspace,
         claudeBin: this.config.claudeSdkBin,
         model: runtime.model,
+        effort: asString(runtime.descriptor.metadata?.reasoningEffort) || undefined,
         permissionMode: runtime.permissionMode,
         resume: runtime.forkSourceSessionId ?? (runtime.hasLiveProviderSession ? runtime.providerSessionId : undefined),
         forkSession: Boolean(runtime.forkSourceSessionId),
@@ -784,6 +787,7 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
             cwd: runtime.workspace,
             claudeBin: this.config.claudeSdkBin,
             model: runtime.model,
+            effort: asString(runtime.descriptor.metadata?.reasoningEffort) || undefined,
             permissionMode: runtime.permissionMode,
             resume: runtime.providerSessionId,
             instructions,
@@ -884,7 +888,7 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
   }
 
   /** Read the same OAuth usage endpoint as Claude Code without spawning or touching a PTY. */
-  async getUsageReport(sessionId: string): Promise<string | null> {
+  async getUsageData(sessionId: string): Promise<ClaudeUsageData> {
     const runtime = this.requireRuntime(sessionId);
     if (runtime.busy) {
       throw new Error("Cannot read Claude usage while a turn is running");
@@ -895,7 +899,16 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
     if (!this.config.claudeStrictMcpConfig) {
       ensureClaudeConfigDir(configDir);
     }
-    return await fetchClaudeUsageReport({ configDir });
+    return await fetchClaudeUsageData({
+      configDir,
+      claudeBin: this.config.claudeBin,
+    });
+  }
+
+  /** Read the same OAuth usage endpoint as Claude Code without spawning or touching a PTY. */
+  async getUsageReport(sessionId: string): Promise<string | null> {
+    const data = await this.getUsageData(sessionId);
+    return data.report;
   }
 
   async dispose(sessionId?: string): Promise<void> {
@@ -984,6 +997,8 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
     } else {
       ensureClaudeConfigDir(this.config.claudeConfigDir);
     }
+    const effort = asString(runtime.descriptor.metadata?.reasoningEffort);
+    if (effort) args.push("--effort", effort);
     ptySession.spawn({
       bin: this.config.claudeBin,
       args,
@@ -1387,6 +1402,7 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
     workspace: string;
     displayName?: string;
     model: string;
+    reasoningEffort?: string;
     permissionMode: ClaudePermissionMode;
     status: AgentSessionDescriptor["status"];
     backend?: ClaudeBackend;
@@ -1404,6 +1420,7 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
       updatedAt: now,
       metadata: {
         model: options.model,
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
         permissionMode: options.permissionMode,
         ...(options.backend ? { backend: options.backend } : {}),
       },

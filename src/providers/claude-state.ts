@@ -12,6 +12,7 @@ export interface ClaudeSessionStateRecord {
   workspace: string;
   displayName?: string;
   model: string;
+  reasoningEffort?: string;
   permissionMode: ClaudePermissionMode;
   createdAt: number;
   lastUsedAt: number;

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -465,7 +465,7 @@ describe("Antigravity TeleCode routing", () => {
       const original = f.state().sessions[0].providerSessionId;
       await f.send(command);
       expect(f.registry.getActiveProvider("123")).toBe("claude");
-      expect(f.sent.at(-1)?.text).toContain("New Claude session selected");
+      expect(f.sent.at(-1)?.text).toContain("New Claude session ready");
       const claude = f.state().sessions.find((session: any) => session.provider === "claude");
       expect(claude.providerSessionId).toBeTruthy();
       expect(claude.metadata.model).toBe(command.endsWith("opus") ? "opus" : "sonnet");
@@ -504,14 +504,58 @@ describe("Antigravity TeleCode routing", () => {
     try {
       await f.send("/agy"); await f.send(`/new ${name}`);
       expect(f.registry.getActiveProvider("123")).toBe("hermes");
-      expect(create).toHaveBeenCalledWith(folder);
+      expect(create).toHaveBeenCalledWith(folder, undefined, undefined);
       const hermes = f.state().sessions.find((session: any) => session.provider === "hermes");
       expect(hermes.metadata.profile).toBe(name.includes(":") ? "social" : undefined);
       expect(f.sent.at(-1)?.text).toContain("New Hermes");
+      expect(f.sent.at(-1)?.text).toContain("Model: fixture. Reasoning:");
+      expect(f.sent.at(-1)?.text).toContain("Auto-compact:");
+      expect(f.sent.at(-1)?.text).not.toContain("Session: ");
       expect(clients).toHaveLength(1);
       await f.send("/new agy");
       expect(f.registry.getActiveProvider("123")).toBe("antigravity");
       expect(clients).toHaveLength(2);
+    } finally { await f.bot.disposeProviders(); }
+  });
+
+  it("configures Antigravity model aliases and thought level before the coordinator submits the task", async () => {
+    const f = await botFixture();
+    try {
+      const backend = f.bot.coordinator!["backend"];
+      const args = { agent: "antigravity", prompt: "Check the build", model: "flash" };
+      const bad = await backend.startSession("123", { ...args, reasoningEffort: "bogus" });
+      expect(bad.ok).toBe(false);
+      expect(clients[0].calls.some(c => c.method === "session/prompt")).toBe(false);
+      const result = await backend.startSession("123", { ...args, reasoningEffort: "low" });
+      expect(result.ok, result.message).toBe(true);
+      expect(result.message).toContain("Model: gemini-flash. Reasoning: low. Auto-compact:");
+      await until(() => clients[1].calls.some(c => c.method === "session/prompt"));
+      const methods = clients[1].calls.map(c => c.method);
+      expect(methods.lastIndexOf("session/set_config_option")).toBeLessThan(methods.indexOf("session/prompt"));
+      await until(() => f.state().sessions.some((s: any) => s.status === "completed"));
+    } finally { await f.bot.disposeProviders(); }
+  });
+
+  it("feeds coordinated Antigravity progress to voice while preserving the chat's edit preference", async () => {
+    const f = await botFixture();
+    try {
+      await f.send("/agy"); await f.send("/verbosity edit");
+      clients[0].blocked = true;
+      await f.send("check the build");
+      await until(() => clients[0].pending.length === 1);
+      await f.send("/coord on");
+      const progress: string[] = [];
+      const unsubscribe = f.bot.voiceSessions!.subscribe("123", () => {}, (_, text) => progress.push(text));
+      clients[0].text("AGY_STATUS");
+      clients[0].update({ sessionUpdate: "tool_call", status: "in_progress", title: "read" });
+      await until(() => progress.length === 1);
+      clients[0].complete("AGY_FINAL");
+      await until(() => f.state().sessions[0].status === "completed");
+      expect(progress[0]).toContain("AGY_STATUS");
+      expect(f.sent.some(item => item.text.includes("AGY_STATUS"))).toBe(false);
+      expect(f.sent.some(item => item.text === "AGY_FINAL")).toBe(true);
+      expect(f.registry.getProgressDelivery("123")).toBe("edit");
+      unsubscribe();
     } finally { await f.bot.disposeProviders(); }
   });
 
@@ -718,9 +762,24 @@ describe("Antigravity TeleCode routing", () => {
       expect(f.sent.some(item => item.text.includes("2. Gemini Flash"))).toBe(true);
       expect(clients[0].calls.some(call => call.method === "session/set_config_option" && call.params.value === "gemini-flash")).toBe(true);
       await f.send("/compact"); await until(() => clients[0].calls.filter(call => call.method === "session/prompt").length === 2);
+      const compactCall = clients[0].calls.filter(call => call.method === "session/prompt")[1];
+      expect(compactCall?.params.prompt[0].text).toBe("/compact");
       await until(() => f.state().sessions.every((session: any) => session.status !== "running"));
       await f.send("/find distinctive canary"); expect(f.sent.at(-1)?.text).toContain("Test conversation");
       await f.send("/use 1"); expect(f.registry.getActiveProvider("123")).toBe("antigravity");
+      const callsPlaced: Array<{ sourceContextKey: string; mode?: string; message?: string }> = [];
+      f.bot.placeWhatsAppCall = async (opts) => {
+        callsPlaced.push(opts);
+        return { callId: `call-${callsPlaced.length}`, mode: opts.mode, sessionTitle: opts.mode === "direct" ? "Test conversation" : undefined, provider: "antigravity" };
+      };
+      await f.send("/call coordinator");
+      await f.send("/call");
+      expect(callsPlaced).toEqual([
+        { sourceContextKey: "123", mode: "coordinator", message: undefined },
+        { sourceContextKey: "123", mode: "direct", message: undefined },
+      ]);
+      expect(f.sent.some(item => item.text.includes("Calling you on WhatsApp now in Coordinator mode."))).toBe(true);
+      expect(f.sent.some(item => item.text.includes("connected directly to this antigravity session"))).toBe(true);
       expect(f.reactions()).toEqual([]);
     } finally { await f.bot.disposeProviders(); }
   });
@@ -924,6 +983,67 @@ describe("Antigravity TeleCode routing", () => {
         { messageId, emojis: ["👀"] }, { messageId, emojis: ["👍"] },
       ]);
     } finally { await f.bot.disposeProviders(); }
+  });
+  // Codex creation throws in this file, so any fallback to Codex fails these tests.
+  describe("voice notes and uploads while a sandboxed Hermes agent is selected", () => {
+    const media = (id: number, extra: object) => ({ update_id: id, message: { ...message(id, ""), text: undefined, ...extra } });
+    const voice = { voice: { file_id: "voice", file_unique_id: "voice", duration: 1 } };
+    const photo = { photo: [{ file_id: "photo.png", file_unique_id: "photo", width: 10, height: 10 }], caption: "photo canary" };
+    const doc = { document: { file_id: "document", file_unique_id: "document", file_name: "sample.txt", mime_type: "text/plain" }, caption: "document canary" };
+    const setup = async () => {
+      const prompts: Array<{ id: string; text: string }> = [];
+      const runtime = {
+        available: () => true, external: () => ({ workspace: path.join(folder, "agent", "work"), inbox: path.join(folder, "agent", "inbox"), outbox: path.join(folder, "agent", "outbox") }),
+        create: vi.fn(async () => ({ id: "native-social", info: {} })), resume: vi.fn(async () => {}),
+        prompt: vi.fn(async (id: string, text: string, emit: (text: string, final: boolean) => Promise<void>) => { prompts.push({ id, text }); await emit("SOCIAL_REPLY", true); }),
+        interrupt: vi.fn(async () => {}), dispose: vi.fn(async () => {}),
+      };
+      mkdirSync(path.join(folder, "agent", "work"), { recursive: true });
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(Buffer.from("attachment"))));
+      const hermes = runtime as unknown as HermesRuntime;
+      const f = await botFixture({}, false, { hermesRuntime: hermes, hermesRuntimeFor: () => hermes, hermesProfiles: () => ["social"] });
+      await f.send("/hermes social");
+      vi.mocked(createCodexSession).mockClear();
+      return { f, runtime, prompts };
+    };
+    it("delivers each to the selected Hermes conversation, never to Codex", async () => {
+      const { f, prompts } = await setup();
+      try {
+        await f.bot.handleUpdate(media(50, voice));
+        await until(() => prompts.length === 1);
+        expect(prompts[0]!.text).toContain("voice canary");
+        expect(prompts[0]!.text).not.toContain("Voice message audio saved at");
+        await until(() => f.state().sessions[0].status !== "running");
+        await f.bot.handleUpdate(media(51, photo));
+        await until(() => prompts.length === 2);
+        await until(() => f.state().sessions[0].status !== "running");
+        await f.bot.handleUpdate(media(52, doc));
+        await until(() => prompts.length === 3);
+        for (const [index, caption] of [[1, "photo canary"], [2, "document canary"]] as const) {
+          expect(prompts[index]!.text).toContain(caption);
+          const line = prompts[index]!.text.split("\n").find((entry) => entry.startsWith('"'))!;
+          const copy = JSON.parse(line) as string;
+          expect(copy.startsWith(path.join(folder, "agent", "inbox"))).toBe(true);
+          expect(readFileSync(copy, "utf8")).toBe("attachment");
+          expect(prompts[index]!.text).not.toContain(".telecode");
+        }
+        expect(prompts.every((entry) => entry.id === "native-social")).toBe(true);
+        expect(createCodexSession).not.toHaveBeenCalled();
+      } finally { await f.bot.disposeProviders(); }
+    });
+    it("reports an unreachable agent instead of handing the message to another one", async () => {
+      const { f, runtime, prompts } = await setup();
+      try {
+        runtime.resume.mockRejectedValue(new Error("has no running gateway"));
+        for (const [index, kind] of [voice, photo, doc].entries()) {
+          f.sent.length = 0;
+          await f.bot.handleUpdate(media(60 + index, kind));
+          expect(f.sent.map((item) => item.text).join(" ")).toContain("No automatic provider fallback.");
+        }
+        expect(prompts).toHaveLength(0);
+        expect(createCodexSession).not.toHaveBeenCalled();
+      } finally { await f.bot.disposeProviders(); }
+    });
   });
   it("hands a burst of files to Antigravity as one prompt, with the message that followed", async () => {
     const f = await botFixture({ uploadBatchQuietMs: 1000 }); vi.stubGlobal("fetch", vi.fn(async () => new Response(Buffer.from("video"))));

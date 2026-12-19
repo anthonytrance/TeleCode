@@ -17,6 +17,8 @@ export interface WhatsAppAgent {
   holdUpload?(chat: string, options?: { onlyIfOpen?: boolean }): ChannelUploadHold | undefined;
   abort(chat: string): Promise<void>;
   reset(chat: string, provider?: AgentBackend | "telecode", model?: string): Promise<string>;
+  getVoice?(): string;
+  setVoice?(voice: string): string;
   dispose(): Promise<void>;
 }
 

@@ -111,6 +111,7 @@ describe("claude sdk engine", () => {
       await collect(runClaudeSdkTurn({
         ...baseOptions,
         resume: "prior-session",
+        effort: "high",
         autoCompactWindow: 200000,
         queryFn,
       }));
@@ -130,6 +131,7 @@ describe("claude sdk engine", () => {
 
     const options = seen[0]!.options;
     expect(options.resume).toBe("prior-session");
+    expect(options.effort).toBe("high");
     expect(options.forkSession).toBeUndefined();
     expect(options.strictMcpConfig).toBe(true);
     expect(options.settingSources).toEqual(["user", "project"]);

@@ -4,10 +4,10 @@ import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync, closeSync } from "node:fs";
 import path from "node:path";
 import type { WhatsAppAgent } from "./agent.js";
-import type { WhatsAppConfig } from "./config.js";
-import { GowaClient } from "./gowa.js";
-import { AGENT_PREFIX, isOwnerChat, isPrincipalChat, isExplicitSendApproval, isSendApproval, parseWebhook, recipientJid, splitWhatsAppText, verifySignature, type WhatsAppMessage } from "./policy.js";
+import { CHATGPT_LIVE_VOICES, DEFAULT_CHATGPT_LIVE_VOICE, effectiveWhatsAppBackend, normalizeChatGptLiveVoice, type WhatsAppConfig } from "./config.js";
+import { AGENT_PREFIX, guestFor, isOwnerChat, isPrincipalChat, isExplicitSendApproval, isSendApproval, parseWebhook, recipientJid, splitWhatsAppText, verifySignature, type WhatsAppMessage } from "./policy.js";
 import { WhatsAppStore } from "./store.js";
+import type { WhatsAppTransport } from "./transport.js";
 import { transcribeAudio } from "../voice.js";
 import { statSync } from "node:fs";
 import { snapshotAttachment, verifyAttachment, removeSnapshot, attachmentReview, VOICE_TRANSCRIPTION_LIMIT, type WhatsAppAttachment } from "./media.js";
@@ -25,7 +25,7 @@ export class WhatsAppService {
   private readonly abortGeneration = new Map<string, number>();
   readonly typing: TypingPresence;
 
-  constructor(readonly config: WhatsAppConfig, readonly store: WhatsAppStore, readonly gowa: GowaClient, readonly agent: WhatsAppAgent,
+  constructor(readonly config: WhatsAppConfig, readonly store: WhatsAppStore, readonly gowa: WhatsAppTransport, readonly agent: WhatsAppAgent,
     private readonly transcribe: typeof transcribeAudio = transcribeAudio, private readonly outgoingRoot?: string) {
     this.typing = new TypingPresence(gowa);
   }
@@ -50,7 +50,13 @@ export class WhatsAppService {
 
   accept(value: unknown): boolean {
     const message = parseWebhook(value, this.config);
-    if (!message || this.store.isEcho(message)) return false;
+    if (!message) return false;
+    return this.acceptMessage(message);
+  }
+
+  /** Accept a pre-normalized message (from Baileys socket or parsed GOWA webhook). */
+  acceptMessage(message: WhatsAppMessage): boolean {
+    if (this.store.isEcho(message)) return false;
     if (!this.store.record(message)) return false;
     if (message.guest) {
       // Guests only reach their pinned agent through the TeleCode core. They never
@@ -64,14 +70,14 @@ export class WhatsAppService {
     }
     if (message.ownerChat) {
       const approvesDraft = !message.mediaType && this.isDraftApproval(message.ownerChat, message.body);
-      if (this.agent.commandsOwnedByCore && !/^\/send(?:\s|$)/.test(message.body) && !approvesDraft) {
+      if (this.agent.commandsOwnedByCore && !/^\/(?:send|voice|call)(?:\s|$)/.test(message.body) && !approvesDraft) {
         this.store.mark(message, "running");
         if (/^\/(?:abort|stop)(?:\s|$)/.test(message.body)) this.abortGeneration.set(message.ownerChat, (this.abortGeneration.get(message.ownerChat) ?? 0) + 1);
         const job = this.dispatchCore(message).finally(() => this.jobs.delete(job));
         this.jobs.add(job);
         return true;
       }
-      if (/^\/(?:abort|send|status|help)(?:\s|$)/.test(message.body) || approvesDraft) {
+      if (/^\/(?:abort|send|status|help|voice|call)(?:\s|$)/.test(message.body) || approvesDraft) {
         this.store.mark(message, "running");
         const task = this.handleImmediate(message).catch(() => {
           this.store.mark(message, "failed", "Command or delivery failed; inspect status before retrying.");
@@ -235,6 +241,29 @@ export class WhatsAppService {
         const draftId = command === "/send" ? args[0] : this.store.singleReviewedDraft(message.ownerChat!);
         const id = await this.sendDraft(draftId, message.ownerChat!);
         response = `WhatsApp accepted the message. Message ID: ${id}.`;
+      } else if (command === "/call") {
+        if (!this.gowa.placeVoiceCall) throw new Error("Voice calling requires the Baileys backend.");
+        const target = message.ownerChat === this.config.number + "@s.whatsapp.net"
+          ? this.config.owners[0] + "@s.whatsapp.net"
+          : message.ownerChat!;
+        const opening = args.length ? args.join(" ").trim().slice(0, 2000) : undefined;
+        const placed = await this.gowa.placeVoiceCall(target, opening ? { message: opening } : undefined);
+        response = `Calling you now on WhatsApp (call ID: ${placed.callId}).`;
+      } else if (command === "/voice") {
+        const current = this.agent.getVoice?.() ?? normalizeChatGptLiveVoice(this.config.voiceCalls?.voice) ?? DEFAULT_CHATGPT_LIVE_VOICE;
+        if (!args.length) {
+          response = `Current WhatsApp call voice: ${current}. Available voices: ${CHATGPT_LIVE_VOICES.join(", ")}. Use /voice NAME to switch (takes effect on the next call, no restart needed).`;
+        } else {
+          const chosen = this.agent.setVoice
+            ? this.agent.setVoice(args[0])
+            : (() => {
+                const v = normalizeChatGptLiveVoice(args[0]);
+                if (!v) throw new Error(`Unknown voice "${args[0]}". Available: ${CHATGPT_LIVE_VOICES.join(", ")}.`);
+                this.config.voiceCalls = { ...(this.config.voiceCalls ?? {}), voice: v };
+                return v;
+              })();
+          response = `WhatsApp call voice set to ${chosen}. It will take effect on your next call (no restart needed).`;
+        }
       } else if (command === "/status") {
         response = JSON.stringify({ provider: this.store.session(message.ownerChat!)?.provider ?? this.config.provider, ...this.store.status() });
       } else response = HELP;
@@ -346,6 +375,7 @@ export class WhatsAppService {
     for (const chat of this.active.keys()) await this.agent.abort(chat).catch(() => {});
     await this.idle();
     await this.typing.close().catch(() => {});
+    await this.gowa.close?.().catch(() => {});
     await this.agent.dispose();
     await serverClosed;
   }
@@ -374,7 +404,62 @@ export class WhatsAppService {
       if (req.method === "GET" && url.pathname === "/status") {
         let connected = false;
         try { await this.gowa.assertAccount(); connected = true; } catch {}
-        result = { connected, agents: this.config.hermes ? ["telecode", "hermes"] : ["telecode"], defaultProvider: this.config.provider, documentLimit: 2_000_000_000, ...this.store.status() };
+        result = {
+          backend: effectiveWhatsAppBackend(this.config),
+          connected,
+          ...(this.gowa.connectionInfo ? { transport: this.gowa.connectionInfo() } : {}),
+          agents: this.config.hermes ? ["telecode", "hermes"] : ["telecode"],
+          defaultProvider: this.config.provider,
+          documentLimit: 2_000_000_000,
+          ...this.store.status(),
+        };
+      } else if (req.method === "POST" && url.pathname === "/pair-code") {
+        if (!this.gowa.requestPairingCode) throw new Error("Pairing code over control API is only used by the Baileys backend.");
+        const code = await this.gowa.requestPairingCode(this.config.number);
+        result = { backend: "baileys", number: this.config.number, pair_code: code };
+      } else if (req.method === "GET" && url.pathname === "/pair-qr") {
+        if (!this.gowa.getQr) throw new Error("QR over control API is only used by the Baileys backend.");
+        const qr = this.gowa.getQr();
+        if (!qr) throw new Error("No QR code is currently pending (already paired or still connecting).");
+        result = { backend: "baileys", qr };
+      } else if (req.method === "POST" && url.pathname === "/call") {
+        if (!this.gowa.placeVoiceCall) throw new Error("Voice calling requires the Baileys backend.");
+        const raw = await readBody(req);
+        const input = raw.length ? (JSON.parse(raw.toString("utf8")) as Record<string, unknown>) : {};
+        const target = typeof input.to === "string" && input.to.trim()
+          ? recipientJid(input.to)
+          : `${this.config.owners[0]}@s.whatsapp.net`;
+        const allowed = isOwnerChat(target, this.config) || Boolean(guestFor(target, this.config));
+        if (!allowed || target === `${this.config.number}@s.whatsapp.net`) {
+          throw new Error("Outbound voice calls are restricted to configured owner or guest numbers.");
+        }
+        const message = typeof input.message === "string" && input.message.trim()
+          ? input.message.trim().slice(0, 2000)
+          : undefined;
+        let voice: string | undefined;
+        if (typeof input.voice === "string" && input.voice.trim()) {
+          voice = normalizeChatGptLiveVoice(input.voice);
+          if (!voice) throw new Error(`Unknown voice "${input.voice}". Available: ${CHATGPT_LIVE_VOICES.join(", ")}.`);
+        }
+        const placed = await this.gowa.placeVoiceCall(target, { ...(message ? { message } : {}), ...(voice ? { voice } : {}) });
+        result = { status: "ringing", ...placed };
+      } else if (req.method === "GET" && url.pathname === "/voice") {
+        result = {
+          voice: this.agent.getVoice?.() ?? normalizeChatGptLiveVoice(this.config.voiceCalls?.voice) ?? DEFAULT_CHATGPT_LIVE_VOICE,
+          available: [...CHATGPT_LIVE_VOICES],
+        };
+      } else if (req.method === "POST" && url.pathname === "/voice") {
+        const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
+        const requested = String(input.voice ?? "").trim();
+        const chosen = this.agent.setVoice
+          ? this.agent.setVoice(requested)
+          : (() => {
+              const v = normalizeChatGptLiveVoice(requested);
+              if (!v) throw new Error(`Unknown voice "${requested}". Available: ${CHATGPT_LIVE_VOICES.join(", ")}.`);
+              this.config.voiceCalls = { ...(this.config.voiceCalls ?? {}), voice: v };
+              return v;
+            })();
+        result = { voice: chosen, available: [...CHATGPT_LIVE_VOICES], restartRequired: false };
       } else if (req.method === "GET" && url.pathname === "/chats") {
         result = await this.gowa.chats(url.searchParams.get("search") ?? "", offset(url));
       } else if (req.method === "GET" && url.pathname === "/messages") {

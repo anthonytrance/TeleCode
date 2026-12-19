@@ -1,13 +1,25 @@
 # WhatsApp integration
 
-TeleCode uses one local GOWA companion-device connection for the linked WhatsApp
-account. It appears under WhatsApp's **Linked Devices**, like a web/desktop
-client. It is an unofficial implementation of the multi-device protocol, not a
-legacy primary-phone login or a Meta Business Cloud API connection.
+TeleCode connects to a linked WhatsApp account as a companion device under
+WhatsApp's **Linked Devices**. It supports two selectable transports, keeping
+both on disk so you can switch without losing the other pairing:
+
+* **Baileys 7.2 (default, `"backend": "baileys"`):** in-process Node.js
+  transport using Node's built-in `node:sqlite` for transactional Signal auth
+  state and local searchable message history, 2 GB streaming document
+  upload/download, and `baileys-voip` + GPT-Live (`gpt-live-1.1-codex`) real-time
+  owner voice calling.
+* **GOWA (preserved fallback, `"backend": "gowa"`):** the existing custom
+  whatsmeow executable (`gowa/whatsapp-telecode.exe`) and webhook bridge.
+
+Switch backends at any time with `npm run whatsapp -- backend baileys` or
+`npm run whatsapp -- backend gowa` and restart TeleCode. Neither command deletes
+the other backend's session files.
 
 WhatsApp chats run through the same TeleCode bridge, commands and agents as
-Telegram: Codex, Claude, and any Hermes agent through its own gateway. It needs no Beeper account. Node.js
-22.13 or newer is required for the durable local SQLite queue.
+Telegram: Codex, Claude, Antigravity, and any Hermes agent through its own
+gateway. It needs no Beeper account. Node.js 22.13 or newer is required for the
+durable local SQLite queue (Node 24+ built-in `node:sqlite` for Baileys).
 
 ## Trusted entry points
 
@@ -31,11 +43,11 @@ through a WhatsApp tool.
 ## Setup
 
 WhatsApp runs inside the normal TeleCode bridge. There is no separate listener
-to start. Requirements: Windows x86_64 for the connector build script, Python 3.11
-or newer with `curl_cffi` (`pip install curl_cffi`), and about 1 GB of disk for
-the Go toolchain the script downloads. Build TeleCode first with `npm run build`.
-The CLI is `npm run whatsapp -- COMMAND` (or `node dist/whatsapp-cli.js COMMAND`);
-every command accepts `--workspace DIR` when not using TeleCode's configured workspace.
+to start. Build TeleCode first with `npm run build`. The CLI is
+`npm run whatsapp -- COMMAND` (or `node dist/whatsapp-cli.js COMMAND`); every
+command accepts `--workspace DIR` when not using TeleCode's configured workspace.
+
+### Default Baileys setup (no Go toolchain required)
 
 1. `npm run whatsapp -- init --number LINKED_NUMBER --owner YOUR_OWN_NUMBER`
    Use international numbers such as `+15551234567`. `LINKED_NUMBER` is the
@@ -43,6 +55,26 @@ every command accepts `--workspace DIR` when not using TeleCode's configured wor
    account); `YOUR_OWN_NUMBER` is the phone you will message it from. This writes
    private credentials and two free loopback ports to `WORKSPACE/.telecode/whatsapp`.
    It does not connect to WhatsApp, and never overwrites an existing config.
+2. Restart TeleCode. On startup it opens the Baileys socket in-process (storing
+   auth state and message history under `WORKSPACE/.telecode/whatsapp/baileys/`).
+3. `npm run whatsapp -- pair-code` requests an 8-digit pairing code through the
+   local control API. On the linked phone open WhatsApp, **Linked Devices**,
+   **Link a device**, **Link with phone number instead**, and enter it. `pair-qr`
+   returns the latest QR string as an alternative. Pairing codes are temporary
+   secrets; do not share them.
+4. `npm run whatsapp -- status` confirms the connection and active backend. Then
+   message the linked number from your own phone (or use its **Message Yourself**
+   chat) and check that the reply comes back there. A message from anyone else
+   must cause no turn.
+
+### Optional GOWA fallback setup
+
+To switch to or keep using the custom GOWA executable (`"backend": "gowa"`),
+requirements are Windows x86_64 for the connector build script, Python 3.11 or
+newer with `curl_cffi` (`pip install curl_cffi`), and about 1 GB of disk for the
+Go toolchain the script downloads:
+
+1. `npm run whatsapp -- backend gowa`
 2. `npm run whatsapp -- configure-gowa` writes the connector's private `.env`.
 3. `python scripts/build-whatsapp-gowa.py --directory WORKSPACE/.telecode/whatsapp`
    downloads the pinned GOWA source and Go toolchain, verifies their SHA-256,
@@ -50,17 +82,7 @@ every command accepts `--workspace DIR` when not using TeleCode's configured wor
    documents, phone-code pairing fix), runs their tests and writes
    `gowa/whatsapp-telecode.exe`. TeleCode requires this build (`v9.9.0-telecode.3`
    or newer); the stock GOWA release is refused.
-4. Restart TeleCode. On startup it launches the connector hidden and detached
-   (through `WORKSPACE/launch_detached.py` when that exists, otherwise directly),
-   logging to `gowa.log`, and starts the listener. An already running connector
-   is reused.
-5. `npm run whatsapp -- pair-code` prints a code. On the linked phone open
-   WhatsApp, **Linked Devices**, **Link a device**, **Link with phone number
-   instead**, and enter it. `pair-qr` is an alternative. Pairing codes are
-   temporary secrets; do not share them.
-6. `npm run whatsapp -- status` confirms the connection. Then message the linked
-   number from your own phone (or use its **Message Yourself** chat) and check
-   that the reply comes back there. A message from anyone else must cause no turn.
+4. Restart TeleCode, then pair with `npm run whatsapp -- pair-code` or `pair-qr`.
 
 Hermes needs no WhatsApp-specific setup. TeleCode finds it through `HERMES_HOME`
 (default `~/.hermes`) and attaches to its running gateway (`hermes gateway start`).
@@ -254,10 +276,68 @@ Activate a tested native executable using the installation's detached-process
 launcher, preserving its existing account, working directory and configuration.
 This does not require restarting TeleCode or pairing another device.
 
-Real-time voice calls are not enabled. Stock GOWA exposes call notifications and
-rejection, not a bidirectional audio interface. The separate `meowcaller` project
-documents live media on an existing whatsmeow client and is a possible future
-extension of this single native connection, not another listener or paired agent.
+### Real-time voice calls (Baileys backend)
+
+On the default Baileys backend, incoming 1-on-1 audio calls from configured
+owner numbers or allowed WhatsApp guests (for example the social team, unless
+`"voiceCalls": false` is set on that guest entry) are answered via
+`baileys-voip` and bridged over WebRTC (`node-datachannel` + `opusscript`) to
+OpenAI's ChatGPT subscription voice model (`gpt-live-1.1-codex`, reading the
+local Codex/Hermes subscription token without rotating refresh tokens).
+
+Strangers not on the owner or guest allowlist, group calls, and video calls are
+completely ignored (neither answered nor rejected, so normal calls continue
+ringing the phone untouched). Configured guest callers are strictly isolated to
+their own allowed agent(s) and their own lane sessions only; they cannot see
+owner sessions, Telegram lanes, other providers, or global voice settings.
+
+Owner calls use the coordinator to find and resume work across channels. A
+direct call focuses on the attached session. Asking for an earlier session
+or confirming pending work keeps the request in an existing conversation.
+Name the task if more than one session could match. Ask for a new session
+explicitly to start separate work.
+
+In Telegram or WhatsApp, use `/coord on` to coordinate tasks and `/coord off`
+to return to ordinary chat. Text gets the coordinator's reply, worker finals,
+questions and errors. The saved progress setting for ordinary chat stays
+unchanged. A bare `/stop` in coordinator mode targets the single running task
+requested in that chat. When several tasks are running, name the task to stop.
+
+The coordinator supports these spoken requests.
+
+* Session search (`/find` across Claude, Codex, Antigravity, and Hermes):
+  `find sessions about <topic>`, `search my <topic> sessions`
+* One-step or numbered session activation (`/use`):
+  `open my <topic> session`, `activate the session about <topic>`, `open number 2`,
+  `use the first one`, `list my sessions`, `previous session`, `next session`
+* Multi-session live status tracking across WhatsApp, Telegram, and background
+  turns: `what sessions are running`, `check status of all my sessions`,
+  `what is my <topic/provider> session doing`, `is my <topic/provider> session done`.
+  Live calls receive coordinated worker progress as it happens, as well as
+  completions and failures. Other background activity supplies quiet context
+  for status questions.
+* Session/provider controls: `stop`/`cancel`, `status`,
+  `new [provider] session [to/about <task>]`, `new topic: <task>`,
+  `yes, start a new session for that`, and
+  `switch to claude|codex|hermes|antigravity [prompt]`
+* Voice switching (no restart needed, takes effect on the next call because
+  OpenAI locks voice during an active call): spoken (`change voice to ember`,
+  `what voices are available`), WhatsApp chat (`/voice` or `/voice ember`), or
+  CLI (`npm run whatsapp -- voice ember`). ChatGPT subscription live voices:
+  `sol` (default), `arbor`, `breeze`, `cove`, `ember`, `juniper`, `maple`,
+  `spruce`, `vale`.
+* Agent-triggered outbound calls (wake-up briefings, cron jobs, task-complete
+  callbacks): `npm run whatsapp -- call [--message TEXT | --message-file FILE] [--voice NAME] [--to OWNER_NUMBER]`
+  or `/call [opening message]` in owner WhatsApp chat. Strictly limited to
+  configured owner/guest numbers (never third-party contacts). When a message is
+  provided, GPT-Live delivers it immediately on answer and stays on the line.
+Configure or disable voice calls in `config.json` with:
+
+```json
+"voiceCalls": { "enabled": true, "voice": "marin" }
+```
+
+On the GOWA fallback backend, real-time voice calls remain disabled.
 
 This uses an unofficial WhatsApp companion client. Protocol changes can require
 an update or re-pairing; account restrictions remain possible. Disconnect through

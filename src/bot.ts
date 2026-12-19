@@ -7,7 +7,8 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 import { autoRetry } from "@grammyjs/auto-retry";
-import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
+import { Bot, InlineKeyboard, InputFile, Context } from "grammy";
+import type { Update } from "grammy/types";
 import * as pty from "node-pty";
 
 import { bridgeLog, initBridgeLog } from "./bridge-log.js";
@@ -97,8 +98,19 @@ import {
   type CodexThreadRecord,
 } from "./codex-state.js";
 import type { CodexBackend, ClaudePermissionMode, ProgressDelivery, TeleCodeConfig, ToolVerbosity } from "./config.js";
-import { contextKeyFromCtx, isTopicContextKey, parseContextKey, type TelegramContextKey } from "./context-key.js";
+import { contextKeyFromCtx, deliveryLane, isTopicContextKey, parseContextKey, type TelegramContextKey } from "./context-key.js";
 import { ChannelRouter, type ChannelGrant } from "./channel-router.js";
+import {
+  TeleCodeCoordinator,
+  describeCoordinatorFailure,
+  formatCoordinatorWorkerPrompt,
+  isQuotaOrUsageLimitError,
+  resolvePermittedAgent,
+  type CoordinatorActionResult,
+  type CoordinatorBackend,
+  type CoordinatorPrincipal,
+  type CoordinatorSessionSummary,
+} from "./coordinator.js";
 import { UploadBatcher } from "./upload-batcher.js";
 import { HermesRuntime, type HermesSessionRow } from "./providers/hermes-runtime.js";
 import { HermesController, hermesAgentName, hermesProfile } from "./providers/hermes-controller.js";
@@ -118,6 +130,9 @@ import { ClaudeProviderAdapter, PromptNotDeliveredError } from "./providers/clau
 import { AntigravityProviderAdapter } from "./providers/antigravity-adapter.js";
 import { AntigravityController } from "./providers/antigravity-controller.js";
 import { classifyClaudeSlashCommand } from "./providers/claude-commands.js";
+import { ensureClaudeConfigDir } from "./providers/claude-config-dir.js";
+import { getUsableClaudeResetOptions } from "./providers/claude-usage.js";
+import { readClaudeTranscriptHistory } from "./providers/claude-transcript.js";
 import { claudeProcessRegistryPath } from "./providers/claude-process-registry.js";
 import {
   ClaudeSessionStateIndex,
@@ -128,10 +143,28 @@ import {
 import { findTranscript } from "./providers/claude-transcript.js";
 import type { AgentProviderEvent, AgentProviderKind, AgentSessionDescriptor } from "./providers/types.js";
 import { createSessionSearchIndex, type SessionSearchHit } from "./session-search.js";
+import { claudeEffort, codexEffort, codexModelLine, codexStartText, modelLine, sessionStartText, SessionSettingError, type SessionStartOptions } from "./session-start.js";
+import { pickRecentSessions, sessionUsedAt, type RankedSession } from "./session-recency.js";
+import { matchingTaskGoals } from "./coordinator-followups.js";
 import { SessionRegistry } from "./session-registry.js";
+import { loadSessionResults, saveSessionResults } from "./session-results.js";
 import { UserQuestions, formatAsyncQuestion } from "./user-questions.js";
 import { findRunningClaudeTelegramPluginProcesses } from "./startup-safety.js";
-import { mergeLiveAppServerRateLimits, readLatestCodexUsage, renderUsagePlain } from "./usage.js";
+import {
+  LIMIT_RESET_COMMAND_ALIASES,
+  LimitResetCoordinator,
+  parseLimitResetArgument,
+  renderLimitResetHelp,
+  type LimitResetDeps,
+  type LimitResetProvider,
+  type PendingLimitResetOffer,
+} from "./limit-resets.js";
+import {
+  getAvailableCodexResetCredits,
+  mergeLiveAppServerRateLimits,
+  readLatestCodexUsage,
+  renderUsagePlain,
+} from "./usage.js";
 import { hasUsageReader, readVendorUsage, USAGE_READERS } from "./usage-vendors.js";
 import { getAvailableBackends, transcribeAudio } from "./voice.js";
 import { normalizePersistedWorkspace } from "./workspace-normalization.js";
@@ -232,6 +265,7 @@ const TELECODE_COMMANDS_WHILE_CLAUDE_ACTIVE = new Set([
   "voice",
   "mcp",
   "newsummary",
+  ...LIMIT_RESET_COMMAND_ALIASES,
 ]);
 const NEW_FROM_SUMMARY_PROMPT = [
   "Create a compact handoff summary for continuing this Codex session in a fresh thread.",
@@ -299,7 +333,9 @@ type UploadBatchFile = {
 type UploadBatchItem = {
   ctx: Context;
   chatId: TelegramChatId;
-  provider: "claude" | "antigravity" | "codex";
+  provider: "claude" | "antigravity" | "codex" | "hermes";
+  /** The Hermes session that was selected when this item arrived. */
+  hermesTarget?: AgentSessionRecord;
   /** Caption, typed text or voice transcript. */
   text?: string;
   files: UploadBatchFile[];
@@ -423,8 +459,96 @@ function paginateKeyboard(items: KeyboardItem[], page: number, prefix: string): 
   return keyboard;
 }
 
+export interface VoiceSessionEntry {
+  id: string;
+  provider: AgentProviderKind;
+  agent?: string;
+  title: string;
+  status: "running" | "idle" | "completed" | "failed" | "aborted";
+  channel: string;
+  isCurrentChat: boolean;
+  isSelected: boolean;
+  startedAt?: number;
+  updatedAt: number;
+  model?: string;
+  error?: string;
+  latestActivity?: string;
+  latestActivityAt?: number;
+  recentActivity?: Array<{ at: number; text: string }>;
+  /** Start of the last final answer, so a question about it needs no lookup. */
+  lastResult?: string;
+}
+
+export interface VoiceSessionsSnapshot {
+  currentChat: string;
+  activeProvider: AgentProviderKind;
+  activeSession?: VoiceSessionEntry;
+  running: VoiceSessionEntry[];
+  recent: VoiceSessionEntry[];
+  searchIndexReady: boolean;
+  indexedFiles: number;
+}
+
+export interface VoiceSessionMatch {
+  index: number;
+  sessionId?: string;
+  provider: AgentProviderKind;
+  agent?: string;
+  title: string;
+  status: string;
+  updatedAt: number;
+  snippet?: string;
+  summary?: string;
+  isCurrent?: boolean;
+}
+
+export interface VoiceSessionSearchResult {
+  status: "ready" | "rebuilding" | "empty";
+  query: string;
+  totalMatches: number;
+  matches: VoiceSessionMatch[];
+  message: string;
+}
+
+export interface VoiceSessionListResult {
+  active?: VoiceSessionMatch;
+  items: VoiceSessionMatch[];
+  message: string;
+}
+
+export interface VoiceSessionsFacade {
+  snapshot(contextKey: TelegramContextKey): VoiceSessionsSnapshot;
+  find(contextKey: TelegramContextKey, query: string): Promise<VoiceSessionSearchResult>;
+  list(contextKey: TelegramContextKey, limit?: number): Promise<VoiceSessionListResult>;
+  subscribe(contextKey: string, listener: (id: string, text: string) => void,
+    onProgress?: (id: string, text: string) => void): () => void;
+  /** Non-destructively send or steer an existing session by ID (never aborts). */
+  sendOrSteerSession(
+    contextKey: TelegramContextKey,
+    options: { sessionId?: string; prompt: string; steerIfBusy?: boolean; ownerApprovalQuote?: string },
+  ): Promise<CoordinatorActionResult>;
+  /** Explicitly stop a specific session (or the active session). */
+  stopSession(
+    contextKey: TelegramContextKey,
+    options?: { sessionId?: string },
+  ): Promise<CoordinatorActionResult>;
+  /** Activate a session without aborting running turns. */
+  activateSession(
+    contextKey: TelegramContextKey,
+    options: { sessionId?: string; index?: number },
+  ): Promise<CoordinatorActionResult>;
+}
+
 export interface TeleCodeBot extends Bot<Context> {
   channels: ChannelRouter;
+  voiceSessions?: VoiceSessionsFacade;
+  coordinator?: TeleCodeCoordinator;
+  voiceSettingsHandler?: (contextKey: TelegramContextKey, voice?: string) => Promise<CoordinatorActionResult>;
+  placeWhatsAppCall?: (options: {
+    sourceContextKey: TelegramContextKey;
+    message?: string;
+    mode?: "direct" | "coordinator";
+  }) => Promise<{ callId: string; mode?: "direct" | "coordinator"; sessionId?: string; sessionTitle?: string; provider?: string; agent?: string }>;
   disposeProviders(): Promise<void>;
   /** Kick off the initial background build of the /find session search index. */
   startSessionSearchIndexing(): void;
@@ -445,8 +569,65 @@ export function createBot(
     updaterRunner?: CommandRunner;
     updaterRepoDir?: string;
     onRestartExit?: () => Promise<void> | void;
+    limitResetDeps?: LimitResetDeps;
   } = {},
 ): TeleCodeBot {
+  const sessionActivityById = new Map<string, Array<{ at: number; text: string }>>();
+  const recordSessionActivity = (sessionId: string | undefined, rawText: string | undefined): void => {
+    if (!sessionId || !rawText) return;
+    const cleaned = rawText
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 240);
+    if (!cleaned) return;
+    const list = sessionActivityById.get(sessionId) ?? [];
+    if (list.length && list[list.length - 1].text === cleaned) {
+      list[list.length - 1].at = Date.now();
+      return;
+    }
+    list.push({ at: Date.now(), text: cleaned });
+    if (list.length > 5) list.splice(0, list.length - 5);
+    sessionActivityById.set(sessionId, list);
+  };
+  const quotaHintSentAt = new Map<string, number>();
+  const providerContext = new WeakMap<Context, string>();
+  const finalByJob = new Map<string, string>();
+  const providerEvents = {
+    captureProgress(record: AgentSessionRecord, text: string) {
+      if (!coordinated(record.laneKey, record.id)) return false;
+      captureWorkerProgress(record.id, text);
+      return true;
+    },
+    bindSession(ctx: Context, id: string) { providerContext.set(ctx, id); },
+    onFinal(job: string, text: string) { finalByJob.set(job, text.slice(0, 24_000)); },
+  };
+  const recordLaneActivity = (ctx: Context, rawText: string | undefined): void => {
+    const lane = contextKeyFromCtx(ctx);
+    if (!lane) return;
+    const bound = providerContext.get(ctx);
+    const selected = bound ? agentSessions.getSession(bound) : agentSessions.getSelectedSession(lane);
+    if (selected) recordSessionActivity(selected.id, rawText);
+    if (
+      rawText &&
+      selected &&
+      coordinatorModeLanes.has(lane) &&
+      !rawText.startsWith("Usage limit reached on ") &&
+      isQuotaOrUsageLimitError(rawText)
+    ) {
+      const lastSent = quotaHintSentAt.get(selected.id) ?? 0;
+      if (Date.now() - lastSent > 60_000) {
+        quotaHintSentAt.set(selected.id, Date.now());
+        const agentLabel = selected.provider === "hermes"
+          ? hermesAgentName(HermesController.profileOf(selected))
+          : selected.provider;
+        const title = cleanProviderSessionTitle(selected.displayName || `${agentLabel} session`);
+        const hint = `Usage limit reached on ${agentLabel} ("${title}"). Reply "continue on codex" (or claude, antigravity, hermes) and I will hand over the recent context and keep going.`;
+        void safeReply(ctx, escapeHTML(hint), { fallbackText: hint }).catch(() => {});
+      }
+    }
+  };
+
   const bot = new Bot<Context>(config.telegramBotToken) as TeleCodeBot;
   const userQuestions = new UserQuestions();
   const asyncQuestionSessions = new Map<string, CodexSessionRuntime>();
@@ -465,8 +646,11 @@ export function createBot(
     session.workspace = normalizePersistedWorkspace(session.workspace, config.workspace);
   }
   const agentSessions = new AgentSessionManager({ state: agentSessionState });
+  const claudeState = config.enableClaudeProvider
+    ? new ClaudeSessionStateIndex(new ClaudeStateStore(claudeProviderStatePath(config.workspace)))
+    : undefined;
   applyAgentSessionRepairs(
-    agentSessions,
+    agentSessions, registry, claudeState,
     path.join(config.workspace, ".telecode", "provider-state", "agent-session-repair.json"),
   );
   agentSessions.abortPersistedJobs();
@@ -540,6 +724,44 @@ export function createBot(
     resolveVendorModel(model) ? undefined : await claudeAdapter?.listModels?.();
   const describeClaudeModel = async (model: string): Promise<string> =>
     formatClaudeModelChoice(model, await claudeModelCatalog(model));
+  const claudeStartText = async (descriptor: AgentSessionDescriptor, heading?: string): Promise<string> => {
+    const model = String(descriptor.metadata?.model || registry.getClaudeDefaultModel());
+    const vendor = resolveVendorModel(model);
+    const home = config.claudeStrictMcpConfig
+      ? process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), ".claude") : config.claudeConfigDir;
+    const effort = descriptor.metadata?.reasoningEffort ?? claudeEffort(home, descriptor.workspace);
+    const name = vendor ? describeVendorModel(vendor) : await describeClaudeModel(model).catch(() => model);
+    return sessionStartText("Claude", name, effort, config.claudeAutoCompactWindow, heading);
+  };
+  /** "Claude: SESSION NAME." for a provider switch, plus "Still working." while a turn runs. */
+  const switchSessionLine = (lane: TelegramContextKey, provider: "claude" | "codex"): string => {
+    const label = provider === "claude" ? "Claude" : "Codex";
+    // After a restart nothing is live yet: name the saved session the next turn resumes.
+    const saved = provider === "claude" && !claudeSessions.has(lane) ? claudeState?.get(lane) : undefined;
+    const threadId = provider === "codex"
+      ? registry.get(lane)?.getInfo().threadId ?? registry.storedThreadId(lane) : undefined;
+    const raw = provider === "claude"
+      ? claudeSessions.get(lane)?.displayName
+        ?? (saved && canResumePersistedClaudeSession(saved) ? saved.displayName : undefined)
+      : threadId ? resolveCodexSessionDisplayName(threadId, "") : undefined;
+    // A Claude session is called "TeleCode LANE" until its first exchange names it.
+    const name = raw && raw !== "Claude Code" && raw !== `TeleCode ${lane}` ? cleanProviderSessionTitle(raw) : "new session";
+    return `${label}: ${name}.${isProviderBusy(lane, provider) ? " Still working." : ""}`;
+  };
+  /** The shared "Model: X. Reasoning: Y." line for a lane's Claude or Codex session. */
+  const switchModelLine = async (lane: TelegramContextKey, provider: "claude" | "codex"): Promise<string> => {
+    if (provider === "codex") {
+      const info = registry.get(lane)?.getInfo();
+      return codexModelLine({ model: info?.model ?? registry.getDefaultModel(), reasoningEffort: info?.reasoningEffort });
+    }
+    const descriptor = claudeSessions.get(lane), persisted = claudeState?.get(lane);
+    const model = String(descriptor?.metadata?.model ?? persisted?.model ?? registry.getClaudeDefaultModel());
+    const vendor = resolveVendorModel(model);
+    const home = config.claudeStrictMcpConfig
+      ? process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), ".claude") : config.claudeConfigDir;
+    return modelLine(vendor ? describeVendorModel(vendor) : await describeClaudeModel(model).catch(() => model),
+      descriptor?.metadata?.reasoningEffort ?? claudeEffort(home, descriptor?.workspace ?? persisted?.workspace ?? config.claudeWorkspace));
+  };
   const claudeModelLines = async (model: string, observedModel: unknown): Promise<string[]> => {
     const catalog = await claudeModelCatalog(model);
     const lines = [`Model: ${formatClaudeModelChoice(model, catalog)}`];
@@ -549,9 +771,6 @@ export function createBot(
     }
     return lines;
   };
-  const claudeState = config.enableClaudeProvider
-    ? new ClaudeSessionStateIndex(new ClaudeStateStore(claudeProviderStatePath(config.workspace)))
-    : undefined;
   const claudeBackendPrefs = config.enableClaudeProvider
     ? new ClaudeBackendPrefs(claudeBackendPrefsPath(config.workspace))
     : undefined;
@@ -559,6 +778,88 @@ export function createBot(
   // Guest chats (other people's numbers granted on a channel): the agents they may
   // use and their own folder, where every fresh session of theirs starts.
   const guestGrants = new Map<TelegramContextKey, ChannelGrant>();
+  const getGuestGrant = (contextKey: TelegramContextKey): ChannelGrant | undefined =>
+    bot.channels.grantForContextKey(contextKey) ?? guestGrants.get(deliveryLane(contextKey));
+  const ownerLane = (key: string): boolean => {
+    const lane = deliveryLane(key);
+    const port = bot.channels.portForContextKey(lane);
+    return port ? port.authorize() && !getGuestGrant(lane)
+      : parseContextKey(lane).chatId === config.telegramAllowedUserIds[0] && parseContextKey(lane).chatId > 0;
+  };
+  const requireVoiceAccess = (key: string): ChannelGrant | undefined => {
+    if (ownerLane(key)) return;
+    const port = bot.channels.portForContextKey(key);
+    if (!port?.authorize() || !port.grant) throw new Error("This chat is not authorized for coordination.");
+    return port.grant;
+  };
+  const isGuestLane = (contextKey: TelegramContextKey): boolean => Boolean(getGuestGrant(contextKey));
+  const isOwnerForLimitReset = (ctx: Context, contextKey: TelegramContextKey): boolean =>
+    !isGuestLane(contextKey) && !bot.channels.grant(ctx);
+  const resolveClaudeResetConfigDir = (cfg: TeleCodeConfig): string => {
+    const dir = cfg.claudeStrictMcpConfig
+      ? path.join(homedir(), ".claude")
+      : cfg.claudeConfigDir;
+    if (!cfg.claudeStrictMcpConfig) {
+      ensureClaudeConfigDir(dir);
+    }
+    return dir;
+  };
+  const limitResets = new LimitResetCoordinator(config, {
+    resolveClaudeConfigDir: resolveClaudeResetConfigDir,
+    ...options.limitResetDeps,
+  });
+  const readLiveCodexRateLimits = options.limitResetDeps?.readCodexRateLimits
+    ?? ((cfg: TeleCodeConfig) => readCodexAppServerRateLimits(cfg));
+  const buildLimitResetConfirmKeyboard = (offers: PendingLimitResetOffer[]): InlineKeyboard | undefined => {
+    if (offers.length === 0) {
+      return undefined;
+    }
+    const keyboard = new InlineKeyboard();
+    for (const offer of offers) {
+      keyboard.text(offer.buttonLabel, `limitreset_go:${offer.id}`).row();
+    }
+    keyboard.text(
+      "Cancel",
+      offers.length === 1 ? `limitreset_no:${offers[0].id}` : "limitreset_no:all",
+    );
+    return keyboard;
+  };
+  const runLimitResetInspect = async (
+    ctx: Context,
+    contextKey: TelegramContextKey,
+    providers: LimitResetProvider[],
+    messageThreadId?: number,
+  ): Promise<void> => {
+    const result = await limitResets.inspect(contextKey, providers);
+    const replyMarkup = buildLimitResetConfirmKeyboard(result.offers);
+    await safeReply(ctx, escapeHTML(result.text), {
+      fallbackText: result.text,
+      messageThreadId,
+      ...(replyMarkup ? { replyMarkup } : {}),
+    });
+  };
+  const coordinatorModeLanes = new Set<TelegramContextKey>();
+  // Private jobs keep their delivery policy even after /coord off. A steer can
+  // also target an existing direct turn, without changing its chat preference.
+  const coordinatedTurns = new Map<string, string>();
+  const coordinated = (lane: string, id?: string): boolean =>
+    deliveryLane(lane) !== lane || coordinatorModeLanes.has(lane) || Boolean(id && coordinatedTurns.has(id));
+  const progressListeners = new Set<(record: AgentSessionRecord, text: string) => void>();
+  const captureWorkerProgress = (id: string | undefined, text: string): void => {
+    if (!id || !text.trim()) return;
+    const previous = sessionActivityById.get(id)?.at(-1);
+    recordSessionActivity(id, text);
+    const latest = sessionActivityById.get(id)?.at(-1);
+    if (!latest || latest === previous || !progressListeners.size) return;
+    const record = agentSessions.getSession(id);
+    if (!record) return;
+    const label = agentOfSession(record) + ", " + coordinatorTitle(record);
+    for (const listener of progressListeners) {
+      try { listener(record, label + ". " + latest.text); } catch { /* A closed call cannot block a worker. */ }
+    }
+  };
+  let syntheticUpdateId = 900_000_000;
+  let syntheticMessageId = 900_000_000;
   const sessionSearch = createSessionSearchIndex({
     indexPath: path.join(config.workspace, ".telecode", "session-index.sqlite"),
     claudeProjectsDir: config.enableClaudeProvider
@@ -593,6 +894,7 @@ export function createBot(
       const repairedMetadata = {
         ...target.metadata,
         model: record.model,
+        ...(record.reasoningEffort ? { reasoningEffort: record.reasoningEffort } : {}),
         permissionMode: record.permissionMode,
         transcriptPath: record.transcriptPath,
         backend: claudeBackendPrefs?.get(record.telegramContextKey) ?? config.claudeBackend,
@@ -1029,6 +1331,7 @@ export function createBot(
   const disposeProviderSessions = async (): Promise<void> => {
     bridgeLog("shutdown", "disposing provider sessions");
     stopAutoUpdater();
+    sessionSearch?.close?.();
     await antigravity.dispose();
     await hermes.dispose();
     if (!claudeAdapter) {
@@ -1416,6 +1719,10 @@ export function createBot(
     const { contextKey, descriptor } = lane;
     const foregroundAtArrival = !lane.background && isProviderForeground(contextKey, "claude");
     const bufferKey = outputBufferSessionId(contextKey, descriptor);
+    if (!final && coordinated(contextKey, bufferKey)) {
+      captureWorkerProgress(bufferKey, text);
+      return;
+    }
     // Store before trying Telegram, so a failed send remains recoverable. Only
     // foreground arrivals held by a running turn may be automatically flushed.
     const buffered = outputBuffer.append(bufferKey, {
@@ -1772,6 +2079,7 @@ export function createBot(
       workspace: descriptor.workspace,
       displayName: descriptor.displayName,
       model: String(descriptor.metadata?.model ?? registry.getClaudeDefaultModel()),
+      reasoningEffort: typeof descriptor.metadata?.reasoningEffort === "string" ? descriptor.metadata.reasoningEffort : undefined,
       permissionMode: asClaudePermissionMode(descriptor.metadata?.permissionMode) ?? config.claudePermissionMode,
       transcriptPath: typeof descriptor.metadata?.transcriptPath === "string"
         ? descriptor.metadata.transcriptPath
@@ -1821,6 +2129,7 @@ export function createBot(
           ...buildClaudeDescriptor(resumablePersisted),
           metadata: {
             model: resumablePersisted.model,
+            reasoningEffort: resumablePersisted.reasoningEffort,
             permissionMode: resumablePersisted.permissionMode,
             transcriptPath: resumablePersisted.transcriptPath,
             backend,
@@ -1850,7 +2159,7 @@ export function createBot(
 
   const createFreshClaudeSession = async (
     contextKey: TelegramContextKey,
-    options: { model?: string } = {},
+    options: SessionStartOptions & { workspace?: string } = {},
   ): Promise<AgentSessionDescriptor> => {
     if (!claudeAdapter) {
       throw new Error("Claude provider is disabled. Set ENABLE_CLAUDE_PROVIDER=true to enable it.");
@@ -1859,10 +2168,11 @@ export function createBot(
     const model = options.model ?? registry.getClaudeDefaultModel();
     const previous = claudeSessions.get(contextKey);
     const descriptor = await claudeAdapter.createSession({
-      workspace: guestGrants.get(contextKey)?.workspace ?? config.claudeWorkspace,
+      workspace: getGuestGrant(contextKey)?.workspace ?? options.workspace ?? config.claudeWorkspace,
       displayName: `TeleCode ${contextKey}`,
       metadata: {
         model,
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
         permissionMode: config.claudePermissionMode,
         backend: getClaudeBackend(contextKey),
       },
@@ -1912,9 +2222,9 @@ export function createBot(
       return;
     }
     try {
-      await createFreshClaudeSession(contextKey, { model: vendorHit.model.slug });
+      const descriptor = await createFreshClaudeSession(contextKey, { model: vendorHit.model.slug });
       registry.setClaudeDefaultModel(vendorHit.model.slug);
-      const text = `New Claude session on ${describeVendorModel(vendorHit)}. The next normal message will use it.`;
+      const text = await claudeStartText(descriptor);
       await safeReply(ctx, escapeHTML(text), { fallbackText: text });
     } catch (error) {
       const text = `Claude model change failed: ${friendlyErrorText(error)}`;
@@ -1956,7 +2266,7 @@ export function createBot(
       });
       persistClaudeSession(contextKey, forked);
       clearSessionSelectionState(contextKey);
-      const message = "Forked this conversation. You are now on the fork; the original stays available under /sessions. Your next message continues from the fork point.";
+      const message = await claudeStartText(forked, "Forked this conversation in Claude.");
       await safeReply(ctx, escapeHTML(message), { fallbackText: message, messageThreadId });
     } catch (error) {
       const message = `Fork failed: ${friendlyErrorText(error)}`;
@@ -2519,7 +2829,8 @@ export function createBot(
   ): Promise<boolean | void> => {
     const parsed = parseContextKey(contextKey);
     const messageThreadId = parsed.messageThreadId;
-    const getProgressDelivery = (): ProgressDelivery => registry.getProgressDelivery(contextKey);
+    const getProgressDelivery = (): ProgressDelivery =>
+      coordinated(contextKey, codexAgentSession?.id) ? "none" : registry.getProgressDelivery(contextKey);
     const shouldStreamAssistantText = (): boolean =>
       config.streamAssistantText && getProgressDelivery() === "messages" && !shouldHoldFinalResponse(userInput);
     const finalizeOnAgentEnd = options.finalizeOnAgentEnd ?? true;
@@ -2606,6 +2917,7 @@ export function createBot(
       if (!codexAgentSession || (!outputText.trim() && !artifactPath)) {
         return;
       }
+      if (outputText.trim()) recordSessionActivity(codexAgentSession.id, outputText);
       outputBuffer.append(codexAgentSession.id, {
         kind,
         text: outputText,
@@ -2889,6 +3201,9 @@ export function createBot(
     };
 
     const sendProgressUpdate = async (rendered: RenderedText): Promise<void> => {
+      if (codexAgentSession) {
+        recordSessionActivity(codexAgentSession.id, rendered.fallbackText ?? rendered.text);
+      }
       const progressDelivery = getProgressDelivery();
       if (finalized || progressDelivery === "none" || rendered.text === lastProgressText) {
         return;
@@ -3086,6 +3401,12 @@ export function createBot(
     const deliverIntermediateAssistantText = async (): Promise<void> => {
       const progressDelivery = getProgressDelivery();
       const text = accumulatedText.trim();
+      if (text && coordinated(contextKey, codexAgentSession?.id)) {
+        captureWorkerProgress(codexAgentSession?.id, text);
+        accumulatedText = "";
+        pendingStreamText = "";
+        return;
+      }
       if (!text || progressDelivery === "none") {
         return;
       }
@@ -3148,6 +3469,7 @@ export function createBot(
       const rememberedText = finalAnswerText.trim() ? finalAnswerText : accumulatedText;
       if (codexAgentSession) {
         lastAssistantReplyBySessionId.set(codexAgentSession.id, buildFinalResponseText(rememberedText));
+        if (agentJobId) providerEvents.onFinal(agentJobId, buildFinalResponseText(rememberedText));
       }
       const finalUndeliveredText = buildFinalResponseText(finalSourceText);
       if (finalUndeliveredText) {
@@ -3197,7 +3519,7 @@ export function createBot(
     };
 
     const callbacks: CodexSessionCallbacks = {
-      onUserInput: request => userQuestions.ask(contextKey, request, async (text, keyboard) => {
+      onUserInput: request => userQuestions.ask(deliveryLane(contextKey), request, async (text, keyboard) => {
         const label = isCodexForeground() ? "" : `Codex question, ${codexAgentSession?.displayName ?? session.getInfo().threadId}:\n\n`;
         let receipt;
         for (const chunk of splitMarkdownForTelegram(label + text)) {
@@ -3205,7 +3527,7 @@ export function createBot(
             fallbackText: chunk.fallbackText, replyMarkup: keyboard, messageThreadId });
         }
         return receipt;
-      }, isCodexForeground),
+      }, () => deliveryLane(contextKey) === contextKey && isCodexForeground()),
       onTextDelta: (delta: string, metadata) => {
         if (metadata?.delivery === "async") {
           const body = formatAsyncQuestion(delta, metadata.questions);
@@ -3222,7 +3544,7 @@ export function createBot(
               if (metadata.questions?.length) {
                 for (const [key, question] of asyncQuestionMessages) if (question.expires < Date.now()) asyncQuestionMessages.delete(key);
                 if (asyncQuestionMessages.size >= 128) asyncQuestionMessages.delete(asyncQuestionMessages.keys().next().value!);
-                asyncQuestionMessages.set(`${contextKey}:${receipt.message_id}`, { session, expires: Date.now() + 15 * 60_000 });
+                asyncQuestionMessages.set(`${deliveryLane(contextKey)}:${receipt.message_id}`, { session, expires: Date.now() + 15 * 60_000 });
               }
             }
           }).catch(error => {
@@ -3234,6 +3556,10 @@ export function createBot(
         const phase = metadata?.phase ?? null;
         if (phase === "final_answer" || phase === "final") {
           finalAnswerText += delta;
+          return;
+        }
+        if (phase === "commentary" && coordinated(contextKey, codexAgentSession?.id)) {
+          captureWorkerProgress(codexAgentSession?.id, delta);
           return;
         }
         accumulatedText += delta;
@@ -3822,6 +4148,7 @@ export function createBot(
     // lane's descriptor or busy state, and it reports with its session named.
     const turnBackgrounded = (): boolean => descriptor !== undefined && backgroundClaudeTurns.has(descriptor.id);
     const turnForeground = (): boolean => !turnBackgrounded() && isProviderForeground(contextKey, "claude");
+    const isCoordinatedTurn = () => coordinated(contextKey, claudeAgentSession?.id);
     const storeTurnDescriptor = (next: AgentSessionDescriptor): void => {
       const record = agentSessions.getSession(claudeAgentSession?.id ?? outputBufferSessionId(contextKey, next));
       if (typeof record?.metadata?.customTitle === "string") {
@@ -3866,6 +4193,7 @@ export function createBot(
       if (!descriptor || !outputText.trim()) {
         return;
       }
+      recordSessionActivity(claudeAgentSession?.id ?? descriptor.id, outputText);
       outputBuffer.append(claudeAgentSession?.id ?? descriptor.id, {
         kind,
         text: outputText,
@@ -3935,6 +4263,11 @@ export function createBot(
       if (!trimmed) {
         return;
       }
+      if (isCoordinatedTurn()) {
+        captureWorkerProgress(claudeAgentSession?.id, trimmed);
+        return;
+      }
+      recordSessionActivity(claudeAgentSession?.id ?? descriptor?.id, trimmed);
       const mode = registry.getProgressDelivery(contextKey);
       if (!turnForeground()) {
         bufferClaudeOutput("assistant", trimmed, false);
@@ -4038,6 +4371,11 @@ export function createBot(
     };
 
     const deliverClaudeStatusMessage = async (message: string, priority = false): Promise<void> => {
+      if (isCoordinatedTurn()) {
+        captureWorkerProgress(claudeAgentSession?.id, message);
+        return;
+      }
+      recordSessionActivity(claudeAgentSession?.id ?? descriptor?.id, message);
       const trimmed = message.trim();
       if (!trimmed) {
         return;
@@ -4098,12 +4436,14 @@ export function createBot(
             // progress (edit or messages) and hold this one; the last held block becomes the
             // final answer rather than a progress line, so the answer is never posted twice.
             const progressMode = registry.getProgressDelivery(contextKey);
-            if ((!turnForeground() || progressMode === "messages" || progressMode === "edit") && pendingAssistantProgressText.trim()) {
+            if ((isCoordinatedTurn() || !turnForeground() || progressMode === "messages" || progressMode === "edit") && pendingAssistantProgressText.trim()) {
               await flushPendingClaudeAssistantProgress();
             }
             pendingAssistantProgressText = event.text;
             streamedText += event.text;
-            scheduleNarrationIdleFlush();
+            // The held block may be the final answer. Wait for a boundary
+            // before voicing it, otherwise a slow result is announced twice.
+            if (!isCoordinatedTurn()) scheduleNarrationIdleFlush();
             break;
           }
           case "assistant_message_complete":
@@ -4111,6 +4451,9 @@ export function createBot(
             sawAssistantCompletion = true;
             finalText = event.text.trim() || streamedText.trim() || pendingAssistantProgressText.trim();
             finalAssistantBlock = pendingAssistantProgressText.trim() || remainingCompletionText(finalText, streamedText);
+            if (isCoordinatedTurn() && finalAssistantBlock && finalText === streamedText.trim()) {
+              finalText = finalAssistantBlock;
+            }
             pendingAssistantProgressText = "";
             break;
           case "session_title_changed":
@@ -4120,7 +4463,7 @@ export function createBot(
             break;
           case "tool_started":
             await flushPendingClaudeAssistantProgress();
-            if (registry.getProgressDelivery(contextKey) === "messages" && config.toolVerbosity === "all") {
+            if (!isCoordinatedTurn() && registry.getProgressDelivery(contextKey) === "messages" && config.toolVerbosity === "all") {
               const line = event.text ? `Claude started ${event.toolName}: ${event.text}` : `Claude started ${event.toolName}`;
               if (turnForeground()) {
                 await replyToClaudeRunSource(source, escapeHTML(line), { fallbackText: line, messageThreadId });
@@ -4142,7 +4485,7 @@ export function createBot(
             break;
           case "tool_failed": {
             await flushPendingClaudeAssistantProgress();
-            if (config.toolVerbosity !== "all" && config.toolVerbosity !== "errors-only") {
+            if (isCoordinatedTurn() || (config.toolVerbosity !== "all" && config.toolVerbosity !== "errors-only")) {
               break;
             }
             const message = `Claude tool failed: ${event.toolName}${event.text ? `: ${event.text}` : ""}`;
@@ -4215,6 +4558,7 @@ export function createBot(
       finalText = finalText.trim() || (sentAssistantProgress ? "" : streamedText.trim());
       if (finalText && claudeAgentSession) {
         lastAssistantReplyBySessionId.set(claudeAgentSession.id, finalText);
+        if (agentJobId) providerEvents.onFinal(agentJobId, finalText);
       }
       // Decide what still needs delivering. When interim narration was streamed as its own
       // messages, every block but the last was already sent; only the held final block
@@ -5020,9 +5364,17 @@ ${message}`,
         messageThreadId,
       });
 
-      const report = vendorReader && activeVendor
-        ? `**${vendorReader.label} usage**\n\n${await readVendorUsage(activeVendor.vendor.id)}`
-        : await claudeAdapter.getUsageReport(descriptor.id);
+      let report: string | null = null;
+      let hasUsableClaudeReset = false;
+      if (vendorReader && activeVendor) {
+        report = `**${vendorReader.label} usage**\n\n${await readVendorUsage(activeVendor.vendor.id)}`;
+      } else if (typeof claudeAdapter.getUsageData === "function") {
+        const usageData = await claudeAdapter.getUsageData(descriptor.id);
+        report = usageData.report;
+        hasUsableClaudeReset = getUsableClaudeResetOptions(usageData).length > 0;
+      } else {
+        report = await claudeAdapter.getUsageReport(descriptor.id);
+      }
       const context = await claudeAdapter.getContext(descriptor.id);
       const used = Number(context.usedTokens ?? 0);
       const window = Number(context.contextWindow ?? config.claudeContextWindow);
@@ -5035,7 +5387,14 @@ ${message}`,
           .replace(/^Context:/u, "Session context:"),
       ];
       const plain = sections.join("\n\n");
-      await safeReply(ctx, formatTelegramHTML(plain), { fallbackText: plain, messageThreadId });
+      const usageKeyboard = hasUsableClaudeReset && isOwnerForLimitReset(ctx, contextKey)
+        ? new InlineKeyboard().text("Check / use Claude limit reset", "limitreset_open:claude")
+        : undefined;
+      await safeReply(ctx, formatTelegramHTML(plain), {
+        fallbackText: plain,
+        messageThreadId,
+        ...(usageKeyboard ? { replyMarkup: usageKeyboard } : {}),
+      });
     } catch (error) {
       const message = `Failed to read usage: ${friendlyErrorText(error)}`;
       await safeReply(ctx, `<b>Failed:</b> ${escapeHTML(friendlyErrorText(error))}`, {
@@ -5097,10 +5456,34 @@ ${message}`,
   // Hermes keeps its conversations in its own gateway, so they are fetched when
   // the list is shown; /use numbers then refer to that same list.
   let hermesSessionRows: Array<HermesSessionRow & { profile?: string }> = [];
-  const refreshHermesSessionRows = async (contextKey: TelegramContextKey): Promise<void> => {
-    if (guestGrants.has(contextKey)) return;
-    hermesSessionRows = await hermes.listSessions(MAX_PROVIDER_SESSION_LIST_LIMIT).catch(() => hermesSessionRows);
-    await antigravity.refreshSessions(contextKey).catch(error => console.warn("Antigravity session discovery failed", String(error)));
+  let lastProviderDiscoveryAt = 0;
+  let providerDiscoveryInFlight: Promise<void> | undefined;
+  const refreshHermesSessionRows = async (
+    contextKey: TelegramContextKey,
+    options?: { maxAgeMs?: number },
+  ): Promise<void> => {
+    if (isGuestLane(contextKey)) return;
+    const maxAgeMs = options?.maxAgeMs ?? 0;
+    if (maxAgeMs > 0 && Date.now() - lastProviderDiscoveryAt < maxAgeMs) return;
+    if (providerDiscoveryInFlight) {
+      await providerDiscoveryInFlight;
+      return;
+    }
+    providerDiscoveryInFlight = (async () => {
+      try {
+        await Promise.all([
+          hermes.listSessions(MAX_PROVIDER_SESSION_LIST_LIMIT)
+            .then((rows) => { hermesSessionRows = rows; })
+            .catch(() => undefined),
+          antigravity.refreshSessions(contextKey)
+            .catch((error) => console.warn("Antigravity session discovery failed", String(error))),
+        ]);
+        lastProviderDiscoveryAt = Date.now();
+      } finally {
+        providerDiscoveryInFlight = undefined;
+      }
+    })();
+    await providerDiscoveryInFlight;
   };
 
   const buildRecentProviderSessionPicks = (
@@ -5111,7 +5494,7 @@ ${message}`,
     const picksByKey = new Map<string, ProviderSessionPick>();
     // A guest sees only the conversations of their own chat, with the agents
     // they may use; never the owner's Codex threads, Claude transcripts or Hermes.
-    const guest = guestGrants.get(contextKey);
+    const guest = getGuestGrant(contextKey);
     if (guest) {
       return agentSessions.listLaneSessions(contextKey)
         .filter((session) => guest.agents.includes(session.provider === "hermes" ? hermesAgentName(HermesController.profileOf(session)) : session.provider))
@@ -5658,7 +6041,8 @@ ${message}`,
         const target = await materializeProviderSessionPick(contextKey, targetPick, false);
         await antigravity.select(contextKey, target);
         clearProviderSessionPicks(contextKey);
-        await safeReply(ctx, escapeHTML(`Antigravity selected: ${target.displayName ?? target.id}.`));
+        const selected = `${formatProviderSessionSelectionMessage(target, listNumber)}\n${modelLine(target.metadata?.model, target.metadata?.effort)}`;
+        await safeReply(ctx, escapeHTML(selected), { fallbackText: selected });
       } catch (error) {
         await safeReply(ctx, escapeHTML(`Could not open Antigravity: ${friendlyErrorText(error)}. Your previous session remains selected.`));
       }
@@ -5678,7 +6062,8 @@ ${message}`,
         const target = await materializeProviderSessionPick(contextKey, targetPick, false);
         await hermes.select(contextKey, target);
         clearProviderSessionPicks(contextKey);
-        await safeReply(ctx, escapeHTML(`Hermes selected: ${target.displayName ?? target.id}.`), { fallbackText: `Hermes selected: ${target.displayName ?? target.id}.` });
+        const selected = `${await hermes.switchLineOf(target, listNumber)}\n${await hermes.modelLineOf(target)}`;
+        await safeReply(ctx, escapeHTML(selected), { fallbackText: selected });
       } catch (error) {
         const text = `Could not select Hermes: ${friendlyErrorText(error)}. Your previous provider remains selected.`;
         await safeReply(ctx, escapeHTML(text), { fallbackText: text });
@@ -5716,9 +6101,10 @@ ${message}`,
       agentSessions.selectSession(contextKey, target.id);
       persistAgentSessionState();
       await flushBufferedPriority(ctx, contextKey, descriptor, parseContextKey(contextKey).messageThreadId);
+      const claudeLine = await switchModelLine(contextKey, "claude");
       const selection = options.concise
-        ? formatBriefProviderSessionSelection(target)
-        : formatProviderSessionSelectionMessage(target, listNumber);
+        ? formatBriefProviderSessionSelection(target, claudeLine)
+        : formatProviderSessionSelectionMessage(target, listNumber, claudeLine);
       const adoptedNote = adopted
         ? "This session is still working. Its answer arrives here as usual; use /replay for what it did while you were away."
         : undefined;
@@ -5800,9 +6186,10 @@ ${message}`,
         agentSessions.selectSession(contextKey, target.id);
         persistAgentSessionState();
         await flushBufferedPriority(ctx, contextKey, target, parseContextKey(contextKey).messageThreadId);
+        const codexLine = await switchModelLine(contextKey, "codex");
         const selection = options.concise
-          ? formatBriefProviderSessionSelection(target)
-          : formatProviderSessionSelectionMessage(target, listNumber);
+          ? formatBriefProviderSessionSelection(target, codexLine)
+          : formatProviderSessionSelectionMessage(target, listNumber, codexLine);
         const adoptedNote = adopted
           ? "This session is still working. Its answer arrives here as usual; use /replay for what it did while you were away."
           : undefined;
@@ -5867,11 +6254,13 @@ ${message}`,
   };
 
   const hermes = new HermesController({
+    ...providerEvents,
+    showModelNotices: ownerLane,
     config, registry, sessions: agentSessions, runtime: options.hermesRuntime ?? new HermesRuntime(), runtimeFor: options.hermesRuntimeFor, profiles: options.hermesProfiles,
     persist: persistAgentSessionState,
-    reply: (ctx, text) => safeReply(ctx, formatTelegramHTML(text), { fallbackText: text }),
-    edit: (ctx, id, text) => safeEditMessage(bot, ctx.chat!.id, id, formatTelegramHTML(text), { fallbackText: text }),
-    progressReply: (ctx, text) => sendTextMessage(ctx.api, ctx.chat!.id, text, { parseMode: undefined, messageThreadId: ctx.message?.message_thread_id }),
+    reply: (ctx, text) => { recordLaneActivity(ctx, text); return safeReply(ctx, formatTelegramHTML(text), { fallbackText: text }); },
+    edit: (ctx, id, text) => { recordLaneActivity(ctx, text); return safeEditMessage(bot, ctx.chat!.id, id, formatTelegramHTML(text), { fallbackText: text }); },
+    progressReply: (ctx, text) => { recordLaneActivity(ctx, text); return sendTextMessage(ctx.api, ctx.chat!.id, text, { parseMode: undefined, messageThreadId: ctx.message?.message_thread_id }); },
     prompt: (ctx, text) => {
       const input = bot.channels.prompt(ctx, text);
       return typeof input === "string" ? input : [input.text, input.stagedFileInstructions].filter(Boolean).join("\n\n");
@@ -5882,12 +6271,13 @@ ${message}`,
   });
 
   const antigravity = new AntigravityController({
+    ...providerEvents,
     config, registry, sessions: agentSessions,
     adapter: options.antigravityAdapter ?? new AntigravityProviderAdapter(path.join(config.workspace, ".telecode", "provider-state", "antigravity")),
     persist: persistAgentSessionState,
-    reply: (ctx, text, keyboard) => safeReply(ctx, formatTelegramHTML(text), { fallbackText: text, replyMarkup: keyboard }),
-    edit: (ctx, id, text) => safeEditMessage(bot, ctx.chat!.id, id, formatTelegramHTML(text), { fallbackText: text }),
-    progressReply: (ctx, text) => sendTextMessage(ctx.api, ctx.chat!.id, text, { parseMode: undefined, messageThreadId: ctx.message?.message_thread_id }),
+    reply: (ctx, text, keyboard) => { recordLaneActivity(ctx, text); return safeReply(ctx, formatTelegramHTML(text), { fallbackText: text, replyMarkup: keyboard }); },
+    edit: (ctx, id, text) => { recordLaneActivity(ctx, text); return safeEditMessage(bot, ctx.chat!.id, id, formatTelegramHTML(text), { fallbackText: text }); },
+    progressReply: (ctx, text) => { recordLaneActivity(ctx, text); return sendTextMessage(ctx.api, ctx.chat!.id, text, { parseMode: undefined, messageThreadId: ctx.message?.message_thread_id }); },
     prompt: (ctx, text) => {
       const input = bot.channels.prompt(ctx, text);
       return typeof input === "string" ? { text: input } : { text: [input.text, input.stagedFileInstructions].filter(Boolean).join("\n\n"), imagePaths: input.imagePaths };
@@ -5914,7 +6304,7 @@ ${message}`,
       return true;
     },
     artifacts: (ctx, folder) => ctx.chat ? deliverArtifacts(ctx, ctx.chat.id, folder, ctx.message?.message_thread_id) : Promise.resolve(),
-    buffer: (sessionId, text) => { outputBuffer.append(sessionId, { kind: "assistant", text, priority: false }); },
+    buffer: (sessionId, text) => { recordSessionActivity(sessionId, text); outputBuffer.append(sessionId, { kind: "assistant", text, priority: false }); },
     reaction: (ctx, state) => state === "failed" ? clearReaction(ctx) : setReaction(ctx, state === "working" ? "👀" : "👍"),
     typing: async (ctx) => { if (ctx.chat) await ctx.api.sendChatAction(ctx.chat.id, "typing"); },
     clearPicks: clearProviderSessionPicks,
@@ -5980,13 +6370,14 @@ ${message}`,
     const value = raw.trim().toLowerCase();
     return value === "hermes:default" ? "hermes" : value;
   };
-  const useGuestAgent = async (lane: TelegramContextKey, agent: string, home: string, fresh = false): Promise<void> => {
+  /** Puts a guest on *agent*; with *fresh*, in a new conversation. Returns the start notice, or
+   * with *describe*, for an existing conversation the shared model line. */
+  const useGuestAgent = async (lane: TelegramContextKey, agent: string, home: string, fresh = false, describe = false): Promise<string | undefined> => {
     if (agent === "antigravity" || agent === "agy") throw new Error("This Antigravity Google login is available only in the owner's interactive chats.");
     if (agent.startsWith("hermes")) {
       const profile = hermesProfile(agent);
-      if (fresh) await hermes.fresh(lane, home, profile);
-      else await hermes.selectAgent(lane, profile, home);
-      return;
+      if (!fresh) { const record = await hermes.selectAgent(lane, profile, home); return describe ? `${await hermes.switchLineOf(record)}\n${await hermes.modelLineOf(record)}` : undefined; }
+      return hermes.startText(await hermes.fresh(lane, home, profile));
     }
     agentSessions.ensureLane(lane, { defaultProvider: agent as "codex" | "claude" });
     const switching = registry.getActiveProvider(lane) !== agent;
@@ -6010,6 +6401,12 @@ ${message}`,
       clearSessionSelectionState(lane);
       persistAgentSessionState();
     }
+    if (!fresh) {
+      const provider = agent === "claude" ? "claude" : "codex";
+      return describe ? `${switchSessionLine(lane, provider)}\n${await switchModelLine(lane, provider)}` : undefined;
+    }
+    const descriptor = agent === "claude" ? claudeSessions.get(lane) : undefined;
+    return descriptor ? claudeStartText(descriptor) : agent === "claude" ? undefined : codexStartText((await registry.getOrCreate(lane, { deferThreadStart: true })).getInfo());
   };
   const GUEST_PASSTHROUGH = new Set(["sessions", "switch", "use", "prev", "previous", "next", "verbosity", "velocity", "progress"]);
 
@@ -6042,8 +6439,8 @@ ${message}`,
         if (!argument) { await say(`You are using ${agent}. Available to you: ${list}. Switch with /provider NAME.`); return; }
         const wanted = normalizeAgentName(argument);
         if (!allowed(wanted)) { await refuse(wanted); return; }
-        await useGuestAgent(lane, wanted, grant.workspace);
-        await say(`Now using ${wanted}. Your last conversation with it continues. Use /new for a fresh one.`);
+        const line = await useGuestAgent(lane, wanted, grant.workspace, false, true);
+        await say(line ?? `Now using ${wanted}.`);
         return;
       }
       if (name === "codex" || name === "claude" || name === "hermes") {
@@ -6053,17 +6450,17 @@ ${message}`,
         const wanted = named ? normalizeAgentName(`hermes:${word}`) : name === "hermes" && !allowed("hermes")
           ? grant.agents.find((entry) => entry.startsWith("hermes:")) ?? "hermes" : name;
         if (!allowed(wanted)) { await refuse(wanted); return; }
-        await useGuestAgent(lane, wanted, grant.workspace);
+        const line = await useGuestAgent(lane, wanted, grant.workspace, false, true);
         if (argument && !named) { await promptWith(argument); return; }
-        await say(`Now using ${wanted}. Your last conversation with it continues. Use /new for a fresh one.`);
+        await say(line ?? `Now using ${wanted}.`);
         return;
       }
       if (name === "new") {
         const words = argument.split(/\s+/).filter(Boolean);
         const wanted = words[0] ? normalizeAgentName(words[0]) : agent;
         if (!allowed(wanted)) { await refuse(wanted); return; }
-        await useGuestAgent(lane, wanted, grant.workspace, true);
-        await say(`New ${wanted} conversation started.${words.length > 1 ? " Your conversations always use your own folder." : ""}`);
+        const started = await useGuestAgent(lane, wanted, grant.workspace, true);
+        await say((started ?? `New ${wanted} conversation started.`) + (words.length > 1 ? "\nYour conversations always use your own folder." : ""));
         return;
       }
       await useGuestAgent(lane, agent, grant.workspace);
@@ -6084,6 +6481,191 @@ ${message}`,
       await say(`Sorry, that did not work: ${friendlyErrorText(error)}`);
       return;
     }
+    await next();
+  });
+
+  bot.use(async (ctx, next) => {
+    const lane = contextKeyFromCtx(ctx);
+    if (!lane || !ownerLane(lane)) {
+      await next();
+      return;
+    }
+    const text = ctx.message?.text?.trim();
+    if (!text) { await next(); return; }
+
+    const callCmd = /^\/call(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
+    if (callCmd) {
+      if (!bot.placeWhatsAppCall) {
+        await safeReply(ctx, escapeHTML("WhatsApp voice calling is not enabled on this bridge (requires Baileys backend)."));
+        return;
+      }
+      const rawArg = callCmd[1]?.trim() ?? "";
+      const coordArgMatch = /^(?:coordinator|coord)(?:\s+([\s\S]*))?$/i.exec(rawArg);
+      const requestedMode: "direct" | "coordinator" = coordArgMatch || coordinatorModeLanes.has(lane)
+        ? "coordinator"
+        : "direct";
+      const message = (coordArgMatch ? coordArgMatch[1]?.trim() : rawArg) || undefined;
+      try {
+        const placed = await bot.placeWhatsAppCall({
+          sourceContextKey: lane,
+          message,
+          mode: requestedMode,
+        });
+        const where = placed.mode === "coordinator"
+          ? " in Coordinator mode"
+          : placed.sessionTitle
+            ? ` connected directly to this ${placed.agent ?? placed.provider ?? ""} session (${placed.sessionTitle})`
+            : "";
+        await safeReply(ctx, escapeHTML(`Calling you on WhatsApp now${where}.`));
+      } catch (error) {
+        await safeReply(ctx, escapeHTML(`Could not place WhatsApp call: ${friendlyErrorText(error)}`));
+      }
+      return;
+    }
+
+    const coordCmd = /^\/(?:coordinator|coord)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
+    if (coordCmd) {
+      const arg = coordCmd[1]?.trim() ?? "";
+      const lower = arg.toLowerCase();
+      const ownerConvKey = "owner";
+      if (!arg || lower === "on") {
+        coordinatorModeLanes.add(lane);
+        const spec = bot.coordinator?.getModelSpec();
+        const fb = bot.coordinator?.getFallbackSpec();
+        const msg = [
+          `Coordinator mode is ON (${spec ? `${spec.provider}:${spec.model}` : "default"}${fb ? `, fallback ${fb.provider}:${fb.model}` : ""}).`,
+          "Send any message or voice note to coordinate across Codex, Claude, Antigravity, Hermes, and Social.",
+          "Worker updates go to live calls. Text gets final answers, questions and failures.",
+          "Commands: /coordinator off, /coordinator status, /coordinator history, /coordinator last, /coordinator repeat, /coordinator model MODEL, /coordinator fallback MODEL|off, /coordinator reset.",
+        ].join("\n");
+        await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+        return;
+      }
+      if (lower === "off" || lower === "exit" || lower === "stop") {
+        coordinatorModeLanes.delete(lane);
+        const msg = "Coordinator mode is OFF. Messages go directly to your active session again.";
+        await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+        return;
+      }
+      if (lower === "status") {
+        const spec = bot.coordinator?.getModelSpec();
+        const fb = bot.coordinator?.getFallbackSpec();
+        const ledger = bot.coordinator?.getTaskLedger(ownerConvKey, lane) ?? [];
+        const snap = voiceSnapshot(lane);
+        const lines = [
+          `Coordinator mode: ${coordinatorModeLanes.has(lane) ? "ON" : "OFF"}`,
+          `Model: ${spec ? `${spec.provider}:${spec.model}` : "unavailable"}`,
+          `Fallback: ${fb ? `${fb.provider}:${fb.model}` : "off"}`,
+          `Running sessions: ${snap.running.length}${snap.running.length ? ` (${snap.running.map((r) => `${r.agent ?? r.provider}: ${r.title}`).join(", ")})` : ""}`,
+          `Tracked tasks in ledger: ${ledger.length}`,
+        ];
+        const msg = lines.join("\n");
+        await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+        return;
+      }
+      if (lower === "history") {
+        const entries = bot.coordinator?.getHistory(ownerConvKey, 8) ?? [];
+        const ledger = bot.coordinator?.getTaskLedger(ownerConvKey, lane) ?? [];
+        if (!entries.length && !ledger.length) {
+          const msg = "No Coordinator history yet.";
+          await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+          return;
+        }
+        const lines: string[] = [];
+        if (entries.length) {
+          lines.push("Recent Coordinator turns (shared across Telegram, WhatsApp, and Voice):");
+          for (const e of entries) {
+            const who = e.role === "user" ? `You (${e.channel ?? "chat"})` : `Coordinator${e.tools?.length ? ` [${e.tools.join(", ")}]` : ""}`;
+            lines.push(`${who}: ${e.content}`);
+          }
+        }
+        if (ledger.length) {
+          lines.push("\nTracked tasks:");
+          for (const item of ledger.slice(0, 8)) {
+            lines.push(`- ${item.agent} "${item.title}" (${item.status}): ${item.goal}`);
+          }
+        }
+        const msg = lines.join("\n");
+        await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+        return;
+      }
+      if (lower === "last") {
+        const last = bot.coordinator?.getLastReply(ownerConvKey);
+        const msg = last ? last.content : "No Coordinator reply recorded yet.";
+        await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+        return;
+      }
+      if (lower === "repeat" || lower === "retry") {
+        const lastUser = bot.coordinator?.getLastUserUtterance(ownerConvKey);
+        if (!lastUser) {
+          const msg = "No previous Coordinator request to repeat.";
+          await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+          return;
+        }
+        runCoordinatorChatTurn(ctx, lane, lastUser.content);
+        return;
+      }
+      if (lower === "reset" || lower === "clear") {
+        bot.coordinator?.resetConversation(ownerConvKey);
+        const msg = "Coordinator conversation history and task ledger cleared.";
+        await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+        return;
+      }
+      const fallbackMatch = /^fallback(?:\s+(.+))?$/i.exec(arg);
+      if (fallbackMatch) {
+        const requested = fallbackMatch[1]?.trim();
+        if (!requested) {
+          const fb = bot.coordinator?.getFallbackSpec();
+          const msg = `Current coordinator fallback: ${fb ? `${fb.provider}:${fb.model}` : "off"}.\nUse /coordinator fallback deepseek/deepseek-v4.1-flash-1214 or /coordinator fallback off.`;
+          await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+          return;
+        }
+        const nextFb = bot.coordinator?.setFallbackSpec(requested);
+        const msg = nextFb
+          ? `Coordinator fallback set to ${nextFb.provider}:${nextFb.model}.`
+          : "Coordinator fallback disabled.";
+        await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+        return;
+      }
+      const modelMatch = /^model(?:\s+(.+))?$/i.exec(arg);
+      if (modelMatch) {
+        const requested = modelMatch[1]?.trim();
+        if (!requested) {
+          const spec = bot.coordinator?.getModelSpec();
+          const msg = `Current coordinator model: ${spec ? `${spec.provider}:${spec.model}` : "unknown"}.\nUse /coordinator model gpt-6-luna or /coordinator model openrouter:MODEL.`;
+          await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+          return;
+        }
+        const nextSpec = bot.coordinator?.setModelSpec(requested);
+        const msg = nextSpec
+          ? `Coordinator model set to ${nextSpec.provider}:${nextSpec.model}.`
+          : "Coordinator is not initialized.";
+        await safeReply(ctx, escapeHTML(msg), { fallbackText: msg });
+        return;
+      }
+      runCoordinatorChatTurn(ctx, lane, arg);
+      return;
+    }
+
+    if (/^\/(?:stop|abort)(?:@\w+)?$/i.test(text) &&
+        (coordinatorModeLanes.has(lane) || (!isBusy(lane) && [...coordinatedTurns.values()].includes(lane)))) {
+      const result = await stopSessionCore(lane);
+      await safeReply(ctx, escapeHTML(result.message), { fallbackText: result.message });
+      return;
+    }
+    if (coordinatorModeLanes.has(lane)) {
+      if (text.startsWith("/")) {
+        const cmdName = /^\/([\w-]+)/.exec(text)?.[1]?.toLowerCase() ?? "";
+        if (["codex", "claude", "antigravity", "agy", "hermes", "use", "switch", "new", "provider"].includes(cmdName)) {
+          coordinatorModeLanes.delete(lane);
+        }
+        await next();
+        return;
+      }
+      runCoordinatorChatTurn(ctx, lane, text);
+      return;
+    }
+
     await next();
   });
 
@@ -6489,7 +7071,7 @@ ${message}`,
     registry.setActiveProvider(contextKey, provider);
     clearProviderSessionPicks(contextKey);
     persistAgentSessionState();
-    const message = `Provider set to ${provider}. New bare /new sessions will use ${provider}.`;
+    const message = `${switchSessionLine(contextKey, provider)} New sessions use ${provider === "codex" ? "Codex" : "Claude"} too.\n${await switchModelLine(contextKey, provider)}`;
     await safeReply(ctx, escapeHTML(message), { fallbackText: message });
   });
 
@@ -6541,10 +7123,9 @@ ${message}`,
       startClaudePrompt(ctx, contextKey, chatId, prompt);
       return;
     }
-    const message = isProviderBusy(contextKey, "claude")
-      ? "Claude Code selected. A Claude turn is still running and future updates will be foreground here."
-      : `Claude Code selected for this ${bot.channels.label(ctx)} context. The next normal message will start or resume Claude.`;
-    await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+    const message = switchSessionLine(contextKey, "claude");
+    const claudeLine = await switchModelLine(contextKey, "claude");
+    await safeReply(ctx, escapeHTML(message + "\n" + claudeLine), { fallbackText: message + "\n" + claudeLine });
   });
 
   const handleClaudeLoginCommand = async (ctx: Context): Promise<void> => {
@@ -6589,10 +7170,9 @@ ${message}`,
       });
       await flushBufferedPriority(ctx, contextKey, record, parseContextKey(contextKey).messageThreadId);
     }
-    const message = isProviderBusy(contextKey, "codex")
-      ? "Codex selected. A Codex turn is still running and future updates will be foreground here."
-      : `Codex selected for this ${bot.channels.label(ctx)} context.`;
-    await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+    const message = switchSessionLine(contextKey, "codex");
+    const codexLine = await switchModelLine(contextKey, "codex");
+    await safeReply(ctx, escapeHTML(message + "\n" + codexLine), { fallbackText: message + "\n" + codexLine });
   });
 
   bot.command("auth", async (ctx) => {
@@ -6819,11 +7399,7 @@ ${message}`,
       try {
         const descriptor = await createFreshClaudeSession(rawContextKey, { model: requestedModel });
         clearSessionSelectionState(rawContextKey);
-        const model = String(descriptor.metadata?.model ?? registry.getClaudeDefaultModel());
-        const message = [
-          backgroundNote,
-          `New Claude session selected with model ${await describeClaudeModel(model)}. The next normal message will use it.`,
-        ].filter(Boolean).join("\n\n");
+        const message = [backgroundNote, await claudeStartText(descriptor)].filter(Boolean).join("\n\n");
         await safeReply(ctx, escapeHTML(message), { fallbackText: message });
       } catch (error) {
         const message = `Claude model change failed: ${friendlyErrorText(error)}`;
@@ -6892,13 +7468,9 @@ ${message}`,
       registry.setActiveProvider(contextKey, "codex");
       mirrorCurrentCodexAgentSession(contextKey, true);
       clearSessionSelectionState(contextKey);
-      const label = isTopicContext(contextKey)
-        ? "New Codex session ready for this topic. The thread will initialize with your next message."
-        : "New Codex session ready. The thread will initialize with your next message.";
-      const notePlain = backgroundNote ? `${backgroundNote}\n\n` : "";
-      const noteHtml = backgroundNote ? `${escapeHTML(backgroundNote)}\n\n` : "";
-      const plainText = `${notePlain}${label}\n\n${renderSessionInfoPlain(info)}`;
-      const html = `${noteHtml}<b>${escapeHTML(label)}</b>\n\n${renderSessionInfoHTML(info)}`;
+      const plainText = [backgroundNote, codexStartText(info),
+        ...(workspace !== config.workspace ? ["Workspace: " + workspace] : [])].filter(Boolean).join("\n\n");
+      const html = escapeHTML(plainText);
       await safeReply(ctx, html, { fallbackText: plainText });
     } catch (error) {
       await safeReply(ctx, `<b>Failed:</b> ${escapeHTML(friendlyErrorText(error))}`, {
@@ -6987,9 +7559,8 @@ ${message}`,
         },
       });
       clearSessionSelectionState(contextKey);
-      const label = isTopicContext(contextKey) ? "New thread created for this topic." : "New thread created.";
-      const plainText = `${label}\n\n${renderSessionInfoPlain(info)}`;
-      const html = `<b>${escapeHTML(label)}</b>\n\n${renderSessionInfoHTML(info)}`;
+      const plainText = codexStartText(info) + "\nWorkspace: " + info.workspace;
+      const html = escapeHTML(plainText);
       await safeReply(ctx, html, { fallbackText: plainText });
     } catch (error) {
       await safeReply(ctx, `<b>Failed:</b> ${escapeHTML(friendlyErrorText(error))}`, {
@@ -7520,8 +8091,8 @@ ${message}`,
         rollbackCount > 0
           ? ` Rolled back ${rollbackCount} turn${rollbackCount === 1 ? "" : "s"} on the fork. File changes were not reverted.`
           : "";
-      const plain = `Forked thread.${rollbackText}\n\n${renderSessionInfoPlain(latestInfo)}`;
-      const html = `<b>Forked thread.</b>${escapeHTML(rollbackText)}\n\n${renderSessionInfoHTML(latestInfo)}`;
+      const plain = codexStartText(latestInfo, "Forked Codex thread." + rollbackText);
+      const html = escapeHTML(plain);
       await safeReply(ctx, html, { fallbackText: plain });
     } catch (error) {
       await safeReply(ctx, `<b>Failed:</b> ${escapeHTML(friendlyErrorText(error))}`, {
@@ -7805,18 +8376,77 @@ ${message}`,
       const cached = await readLatestCodexUsage();
       let snapshot = cached;
       try {
-        const liveResponse = await readCodexAppServerRateLimits(config);
+        const liveResponse = await readLiveCodexRateLimits(config);
         snapshot = mergeLiveAppServerRateLimits(cached, liveResponse);
       } catch (error) {
         console.warn("Fresh app-server usage read failed; using cached session data", error);
       }
       const plain = renderUsagePlain(snapshot);
-      await safeReply(ctx, formatTelegramHTML(plain), { fallbackText: plain });
+      const availableCodexResets = getAvailableCodexResetCredits(snapshot).availableCount;
+      const usageKeyboard = contextKey
+        && isOwnerForLimitReset(ctx, contextKey)
+        && snapshot?.rateLimitsSource === "live-app-server"
+        && availableCodexResets > 0
+        ? new InlineKeyboard().text("Check / use Codex limit reset", "limitreset_open:codex")
+        : undefined;
+      await safeReply(ctx, formatTelegramHTML(plain), {
+        fallbackText: plain,
+        ...(usageKeyboard ? { replyMarkup: usageKeyboard } : {}),
+      });
     } catch (error) {
       const message = `Failed to read usage: ${friendlyErrorText(error)}`;
       await safeReply(ctx, escapeHTML(message), { fallbackText: message });
     }
   });
+
+  const handleLimitResetCommand = async (ctx: Context): Promise<void> => {
+    const contextKey = contextKeyFromCtx(ctx);
+    if (!contextKey) {
+      return;
+    }
+    const messageThreadId = parseContextKey(contextKey).messageThreadId;
+    if (!isOwnerForLimitReset(ctx, contextKey)) {
+      const denied = "/limit_reset is only available to the bridge owner.";
+      await safeReply(ctx, escapeHTML(denied), { fallbackText: denied, messageThreadId });
+      return;
+    }
+
+    const activeProvider = registry.getActiveProvider(contextKey);
+    const action = parseLimitResetArgument(getCommandArgument(ctx), activeProvider);
+
+    if (action.kind === "help") {
+      const helpText = renderLimitResetHelp();
+      await safeReply(ctx, escapeHTML(helpText), { fallbackText: helpText, messageThreadId });
+      return;
+    }
+    if (action.kind === "invalid") {
+      const text = `Unknown /limit_reset option "${action.raw}".\n\n${renderLimitResetHelp()}`;
+      await safeReply(ctx, escapeHTML(text), { fallbackText: text, messageThreadId });
+      return;
+    }
+    if (action.kind === "cancel") {
+      const { cancelled } = limitResets.cancelOffers(contextKey);
+      const text = cancelled > 0
+        ? "Cancelled pending limit reset confirmation. No reset was spent."
+        : "There is no pending limit reset confirmation to cancel.";
+      await safeReply(ctx, escapeHTML(text), { fallbackText: text, messageThreadId });
+      return;
+    }
+    if (action.kind === "confirm") {
+      const result = await limitResets.confirmByText(contextKey, action.selector);
+      bridgeLog(
+        "limit-reset",
+        `text-confirm provider=${result.provider ?? "unknown"} status=${result.status} ok=${result.ok}`,
+      );
+      await safeReply(ctx, escapeHTML(result.text), { fallbackText: result.text, messageThreadId });
+      return;
+    }
+
+    await runLimitResetInspect(ctx, contextKey, action.providers, messageThreadId);
+  };
+
+  bot.command(["limit_reset", "limitreset", "reset_limit", "resetlimit"], handleLimitResetCommand);
+  bot.hears(/^\/(?:limit-reset|reset-limit)(?:@\w+)?(?:\s+[\s\S]*)?$/i, handleLimitResetCommand);
 
   bot.command("mcp", async (ctx) => {
     const arg = getCommandArgument(ctx).trim().toLowerCase();
@@ -8906,6 +9536,7 @@ ${message}`,
         displayName: `${sourceName} (summary)`,
         metadata: {
           model,
+          reasoningEffort: sourceDescriptor.metadata?.reasoningEffort,
           permissionMode,
           backend,
         },
@@ -8943,24 +9574,10 @@ ${message}`,
         console.warn("Failed to dispose the previous Claude runtime after summary handoff", disposeError);
       }
 
-      const plain = [
-        "New Claude session created from summary.",
-        `Workspace: ${createdDescriptor.workspace}`,
-        `Model: ${await describeClaudeModel(String(createdDescriptor.metadata?.model ?? model))}`,
-        `Backend: ${String(createdDescriptor.metadata?.backend ?? backend)}`,
-        "",
-        "Summary:",
-        summary,
-      ].join("\n");
-      const html = [
-        "<b>New Claude session created from summary.</b>",
-        `Workspace: <code>${escapeHTML(createdDescriptor.workspace)}</code>`,
-        `Model: <code>${escapeHTML(await describeClaudeModel(String(createdDescriptor.metadata?.model ?? model)))}</code>`,
-        `Backend: <code>${escapeHTML(String(createdDescriptor.metadata?.backend ?? backend))}</code>`,
-        "",
-        "<b>Summary:</b>",
-        escapeHTML(summary),
-      ].join("\n");
+      const plain = [await claudeStartText(createdDescriptor, "New Claude session created from summary."),
+        ...(targetWorkspace !== config.claudeWorkspace ? ["Workspace: " + targetWorkspace] : []),
+        "", "Summary:", summary].join("\n");
+      const html = escapeHTML(plain);
       await safeReply(ctx, html, { fallbackText: plain });
     } catch (error) {
       if (!committed && createdDescriptor) {
@@ -9066,15 +9683,10 @@ ${message}`,
       updateSessionMetadata(contextKey, session);
 
       const info = session.getInfo();
-      const plain = [`New thread created from summary.`, "", renderSessionInfoPlain(info), "", "Summary:", summary].join("\n");
-      const html = [
-        "<b>New thread created from summary.</b>",
-        "",
-        renderSessionInfoHTML(info),
-        "",
-        "<b>Summary:</b>",
-        escapeHTML(summary),
-      ].join("\n");
+      const plain = [codexStartText(info, "New Codex session created from summary."),
+        ...(info.workspace !== config.workspace ? ["Workspace: " + info.workspace] : []),
+        "", "Summary:", summary].join("\n");
+      const html = escapeHTML(plain);
       await safeReply(ctx, html, { fallbackText: plain });
     } catch (error) {
       await safeReply(ctx, `<b>Failed:</b> ${escapeHTML(friendlyErrorText(error))}`, {
@@ -9423,8 +10035,12 @@ ${message}`,
           currentModel,
           currentDescriptor?.metadata?.observedModel,
         );
+        const claudeHome = config.claudeStrictMcpConfig
+          ? process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), ".claude") : config.claudeConfigDir;
+        const effort = currentDescriptor?.metadata?.reasoningEffort
+          ?? claudeEffort(claudeHome, currentDescriptor?.workspace ?? config.claudeWorkspace);
         const message = [
-          `Claude ${currentLine}`,
+          `Claude ${currentLine}. Reasoning: ${effort || "provider default"}.`,
           ...observedLines,
           `New sessions start on: ${await describeClaudeModel(registry.getClaudeDefaultModel())}`,
           ...choices.map((choice, index) => `${index + 1}. ${choice.label}`),
@@ -9544,6 +10160,7 @@ ${message}`,
     }
 
     const currentModel = session.getInfo().model ?? "(default)";
+    const currentEffort = session.getInfo().reasoningEffort || codexEffort() || "provider default";
     const modelButtons = models.map((model) => ({
       label: `${formatModelButtonLabel(model.displayName)}${model.slug === currentModel ? " ✓" : ""}`,
       callbackData: `model_${model.slug}`,
@@ -9565,7 +10182,7 @@ ${message}`,
     await safeReply(
       ctx,
       [
-        `<b>Current model:</b> <code>${escapeHTML(currentModel)}</code>`,
+        `<b>Model:</b> <code>${escapeHTML(currentModel)}</code>. Reasoning: ${escapeHTML(currentEffort)}.`,
         "",
         "Send /model NUMBER or /model NAME to select:",
         ...(catalogNotice ? [escapeHTML(catalogNotice)] : []),
@@ -9573,7 +10190,7 @@ ${message}`,
       ].join("\n"),
       {
         fallbackText: [
-          `Current model: ${currentModel}`,
+          `Model: ${currentModel}. Reasoning: ${currentEffort}.`,
           "",
           "Send /model NUMBER or /model NAME to select:",
           ...(catalogNotice ? [catalogNotice] : []),
@@ -9824,7 +10441,7 @@ ${message}`,
 
   bot.callbackQuery(/^codex_abort:(.+)$/, async (ctx) => {
     const contextKey = ctx.match?.[1];
-    if (!contextKey) {
+    if (!contextKey || deliveryLane(contextKey) !== contextKeyFromCtx(ctx)) {
       await ctx.answerCallbackQuery();
       return;
     }
@@ -9958,9 +10575,8 @@ ${message}`,
       const info = await session.newThread(workspace);
       updateSessionMetadata(contextKey, session);
       clearSessionSelectionState(contextKey);
-      const label = isTopicContext(contextKey) ? "New thread created for this topic." : "New thread created.";
-      const plainText = `${label}\n\n${renderSessionInfoPlain(info)}`;
-      const html = `<b>${escapeHTML(label)}</b>\n\n${renderSessionInfoHTML(info)}`;
+      const plainText = codexStartText(info) + "\nWorkspace: " + info.workspace;
+      const html = escapeHTML(plainText);
 
       if (messageId) {
         await safeEditMessage(bot, chatId, messageId, html, { fallbackText: plainText });
@@ -10157,6 +10773,96 @@ ${message}`,
     await safeEditMessage(bot, chatId, messageId, html, { fallbackText: plain });
   });
 
+  bot.callbackQuery(/^limitreset_open:(codex|claude)$/, async (ctx) => {
+    const contextKey = contextKeyFromCtx(ctx);
+    const provider = ctx.match?.[1] as LimitResetProvider | undefined;
+    if (!contextKey || !provider) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    if (!isOwnerForLimitReset(ctx, contextKey)) {
+      await ctx.answerCallbackQuery({ text: "Owner only" });
+      return;
+    }
+    const messageThreadId = parseContextKey(contextKey).messageThreadId;
+    await ctx.answerCallbackQuery({
+      text: `Checking ${provider === "codex" ? "Codex" : "Claude"} limit resets...`,
+    });
+    await runLimitResetInspect(ctx, contextKey, [provider], messageThreadId);
+  });
+
+  bot.callbackQuery(/^limitreset_go:([a-f0-9]+)$/i, async (ctx) => {
+    const chatId = ctx.chat?.id;
+    const messageId = ctx.callbackQuery.message?.message_id;
+    const contextKey = contextKeyFromCtx(ctx);
+    const offerId = ctx.match?.[1];
+    if (!contextKey || !offerId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    if (!isOwnerForLimitReset(ctx, contextKey)) {
+      await ctx.answerCallbackQuery({ text: "Owner only" });
+      return;
+    }
+    const messageThreadId = parseContextKey(contextKey).messageThreadId;
+    await ctx.answerCallbackQuery({ text: "Processing limit reset..." });
+    const result = await limitResets.confirmOffer(offerId, contextKey);
+    bridgeLog(
+      "limit-reset",
+      `callback-confirm offer=${offerId} provider=${result.provider ?? "unknown"} status=${result.status} ok=${result.ok}`,
+    );
+    const html = escapeHTML(result.text);
+    if (chatId && messageId) {
+      try {
+        await safeEditMessage(bot, chatId, messageId, html, { fallbackText: result.text });
+        return;
+      } catch {
+        // Fall back to sending a new reply if the original confirmation message cannot be edited.
+      }
+    }
+    await safeReply(ctx, html, { fallbackText: result.text, messageThreadId });
+  });
+
+  bot.callbackQuery(/^limitreset_no:([a-f0-9]+|all)$/i, async (ctx) => {
+    const chatId = ctx.chat?.id;
+    const messageId = ctx.callbackQuery.message?.message_id;
+    const contextKey = contextKeyFromCtx(ctx);
+    const target = ctx.match?.[1];
+    if (!contextKey || !target) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    if (!isOwnerForLimitReset(ctx, contextKey)) {
+      await ctx.answerCallbackQuery({ text: "Owner only" });
+      return;
+    }
+    const { cancelled, wrongContext } = limitResets.cancelOffers(
+      contextKey,
+      target === "all" ? undefined : target,
+    );
+    if (wrongContext) {
+      await ctx.answerCallbackQuery({ text: "Different chat context" });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: "Cancelled" });
+    const plain = cancelled > 0
+      ? "Limit reset cancelled. No reset was spent."
+      : "No active limit reset confirmation remained.";
+    const html = escapeHTML(plain);
+    if (chatId && messageId) {
+      try {
+        await safeEditMessage(bot, chatId, messageId, html, { fallbackText: plain });
+        return;
+      } catch {
+        // Fall back to a plain reply if the message cannot be edited.
+      }
+    }
+    await safeReply(ctx, html, {
+      fallbackText: plain,
+      messageThreadId: parseContextKey(contextKey).messageThreadId,
+    });
+  });
+
   bot.callbackQuery(/^model_(.+)$/, async (ctx) => {
     const chatId = ctx.chat?.id;
     const messageId = ctx.callbackQuery.message?.message_id;
@@ -10339,8 +11045,9 @@ ${message}`,
     }
 
     const antigravityActive = registry.getActiveProvider(rawContextKey) === "antigravity";
-    const contextSession = isClaudeActive(rawContextKey) || antigravityActive ? undefined : await getContextSession(ctx);
-    if (!isClaudeActive(rawContextKey) && !antigravityActive && !contextSession) {
+    const hermesActive = registry.getActiveProvider(rawContextKey) === "hermes";
+    const contextSession = isClaudeActive(rawContextKey) || antigravityActive || hermesActive ? undefined : await getContextSession(ctx);
+    if (!isClaudeActive(rawContextKey) && !antigravityActive && !hermesActive && !contextSession) {
       return;
     }
 
@@ -10362,18 +11069,42 @@ ${message}`,
       return;
     }
 
+    // Fixed now, so a switch during transcription cannot send it to another agent.
+    let hermesTarget: AgentSessionRecord | undefined;
+    if (hermesActive && !(coordinatorModeLanes.has(contextKey) && ownerLane(contextKey))) {
+      hermesTarget = await hermesIntakeTarget(ctx, contextKey);
+      if (!hermesTarget) return;
+    }
+
     // A voice note recorded while files are still arriving belongs to them. Its slot
     // keeps the batch open through transcription. It never opens a batch itself.
     const voiceProvider = registry.getActiveProvider(contextKey);
-    const voiceHold = voiceProvider === "claude" || voiceProvider === "codex" || voiceProvider === "antigravity"
+    const voiceHold = voiceProvider === "claude" || voiceProvider === "codex" || voiceProvider === "antigravity" || hermesTarget
       ? uploadBatcher.hold(contextKey, { onlyIfOpen: true })
       : undefined;
     try {
-      await handleVoiceNote(ctx, contextKey, chatId, session, fileId, voiceHold);
+      await handleVoiceNote(ctx, contextKey, chatId, session, fileId, voiceHold, hermesTarget);
     } finally {
       voiceHold?.release();
     }
   });
+
+  /** The selected Hermes session, or undefined after telling the user it cannot be reached. */
+  async function hermesIntakeTarget(ctx: Context, contextKey: TelegramContextKey): Promise<AgentSessionRecord | undefined> {
+    try {
+      const target = await hermes.intakeTarget(contextKey);
+      if (target) return target;
+      throw new Error("The selected agent changed while this arrived. Please send it again.");
+    } catch (error) {
+      await replyHermesIntakeError(ctx, error);
+      return undefined;
+    }
+  }
+
+  async function replyHermesIntakeError(ctx: Context, error: unknown): Promise<void> {
+    const message = `Hermes: ${friendlyErrorText(error)} No automatic provider fallback.`;
+    await safeReply(ctx, escapeHTML(message), { fallbackText: message });
+  }
 
   async function handleVoiceNote(
     ctx: Context & { message: NonNullable<Context["message"]> },
@@ -10382,6 +11113,7 @@ ${message}`,
     session: CodexSessionRuntime | undefined,
     fileId: string,
     voiceHold: ReturnType<typeof uploadBatcher.hold>,
+    hermesTarget?: AgentSessionRecord,
   ): Promise<void> {
     const busyState = getBusyState(contextKey);
     busyState.transcribing = true;
@@ -10426,12 +11158,27 @@ ${message}`,
 
     let promptText = transcript;
     if (userQuestions.answer(contextKey, transcript, ctx.message.reply_to_message?.message_id) || await answerAsyncQuestion(ctx, contextKey, transcript)) return;
-    if (keptAudioPath) {
+    // A sandboxed agent cannot open this computer's files, so it gets the transcript only.
+    if (keptAudioPath && !(hermesTarget && hermes.isExternal(hermesTarget))) {
       const hint = degenerateTranscriptHint(transcript);
       promptText += `\n\n[Voice message audio saved at: ${keptAudioPath}${hint ? `. ${hint}` : ""}]`;
     }
 
+    if (coordinatorModeLanes.has(contextKey) && !voiceHold && ownerLane(contextKey)) {
+      runCoordinatorChatTurn(ctx, contextKey, transcript);
+      return;
+    }
+
     clearProviderSessionPicks(contextKey);
+    if (hermesTarget) {
+      if (voiceHold) {
+        voiceHold.add({ ctx, chatId, provider: "hermes", hermesTarget, text: promptText, files: [] }, { flushWhenReady: true });
+        return;
+      }
+      try { await hermes.deliver(ctx, hermesTarget, promptText); }
+      catch (error) { await replyHermesIntakeError(ctx, error); }
+      return;
+    }
     lastPromptInput.set(contextKey, transcript);
     if (voiceHold) {
       voiceHold.add({
@@ -10639,6 +11386,16 @@ ${message}`,
     });
   };
 
+  const dispatchHermesUploadBatch = async (items: UploadBatchItem[]): Promise<void> => {
+    const last = items[items.length - 1]!;
+    const files = items.flatMap((item) => item.files);
+    const text = uploadBatchText(items) || (files.length === 1 ? "The user sent a file without a message." : `The user sent ${files.length} files without a message.`);
+    // The layout importAttachments() expects: a sandboxed agent gets its own copies.
+    await hermes.deliver(last.ctx, last.hermesTarget!, files.length
+      ? `${text}\n\nTeleCode channel context:\nSent through Telegram.\n\nOriginal owner attachments on this computer:\n${files.map((file) => JSON.stringify(file.path)).join("\n")}`
+      : text);
+  };
+
   const uploadBatcher = new UploadBatcher<UploadBatchItem>({
     quietMs: uploadBatchQuietMs,
     // Downloads have their own timeouts. This only guards against a hold that is never released.
@@ -10649,6 +11406,8 @@ ${message}`,
         ? dispatchCodexUploadBatch(key, items)
         : provider === "antigravity"
           ? dispatchAntigravityUploadBatch(items)
+          : provider === "hermes"
+          ? dispatchHermesUploadBatch(items)
           : dispatchClaudeUploadBatch(key, items);
       void run.catch((error) => {
         console.error("Upload batch dispatch failed:", error);
@@ -10669,7 +11428,8 @@ ${message}`,
     originalName: string,
     mimeType: string,
     fileSize: number | undefined,
-    provider: "claude" | "antigravity" = "claude",
+    provider: "claude" | "antigravity" | "hermes" = "claude",
+    hermesTarget?: AgentSessionRecord,
   ): Promise<void> {
     const chatId = ctx.chat!.id;
     if (fileSize && fileSize > config.maxFileSize) {
@@ -10710,11 +11470,12 @@ ${message}`,
 
     const caption = ctx.message?.caption?.trim();
     clearProviderSessionPicks(contextKey);
-    lastPromptInput.set(contextKey, caption || stagedFile.safeName);
+    if (provider !== "hermes") lastPromptInput.set(contextKey, caption || stagedFile.safeName);
     hold.add({
       ctx,
       chatId,
       provider,
+      ...(hermesTarget ? { hermesTarget } : {}),
       ...(caption ? { text: caption } : {}),
       files: [{
         path: stagedFile.localPath,
@@ -10733,6 +11494,12 @@ ${message}`,
     if (registry.getActiveProvider(rawContextKey) === "antigravity") {
       const photo = ctx.message.photo[ctx.message.photo.length - 1];
       if (photo) await forwardUploadToClaude(ctx, rawContextKey, photo.file_id, `photo-${Date.now()}.jpg`, "image/jpeg", photo.file_size, "antigravity");
+      return;
+    }
+    if (registry.getActiveProvider(rawContextKey) === "hermes") {
+      const photo = ctx.message.photo[ctx.message.photo.length - 1];
+      const target = await hermesIntakeTarget(ctx, rawContextKey);
+      if (photo && target) await forwardUploadToClaude(ctx, rawContextKey, photo.file_id, `photo-${Date.now()}.jpg`, "image/jpeg", photo.file_size, "hermes", target);
       return;
     }
     if (isClaudeActive(rawContextKey)) {
@@ -10806,6 +11573,11 @@ ${message}`,
     }
     if (registry.getActiveProvider(rawContextKey) === "antigravity") {
       await forwardUploadToClaude(ctx, rawContextKey, doc.file_id, doc.file_name ?? "document", doc.mime_type ?? "application/octet-stream", doc.file_size, "antigravity");
+      return;
+    }
+    if (registry.getActiveProvider(rawContextKey) === "hermes") {
+      const target = await hermesIntakeTarget(ctx, rawContextKey);
+      if (target) await forwardUploadToClaude(ctx, rawContextKey, doc.file_id, doc.file_name ?? "document", doc.mime_type ?? "application/octet-stream", doc.file_size, "hermes", target);
       return;
     }
     if (isClaudeActive(rawContextKey)) {
@@ -10969,6 +11741,1135 @@ ${message}`,
     }
   });
 
+  const agentOfSession = (session: AgentSessionRecord): string =>
+    session.provider === "hermes" ? hermesAgentName(HermesController.profileOf(session)) : session.provider;
+
+  const summaryOfSession = (sessionId: string): string | undefined => {
+    const act = sessionActivityById.get(sessionId)?.at(-1)?.text;
+    if (act?.trim()) return act.replace(/\s+/g, " ").trim().slice(0, 220);
+    const buf = outputBuffer.list(sessionId).filter((ev) => Boolean(ev.text?.trim())).at(-1)?.text;
+    if (buf?.trim()) return buf.replace(/\s+/g, " ").trim().slice(0, 220);
+    const rec = agentSessions.getSession(sessionId);
+    if (rec?.provider === "codex" && rec.providerSessionId) {
+      const th = getThread(rec.providerSessionId);
+      if (th?.firstUserMessage?.trim()) return th.firstUserMessage.replace(/\s+/g, " ").trim().slice(0, 220);
+    }
+    return undefined;
+  };
+
+  const coordinatorTitle = (session: AgentSessionRecord): string => {
+    const title = cleanProviderSessionTitle(session.displayName || session.provider);
+    if (/^(?:coordinator request|relayed from Anthony via coordinator)\b/i.test(title) && ownerLane(session.laneKey)) {
+      const task = bot.coordinator?.getTaskLedger("owner").find(entry => entry.sessionId === session.id);
+      if (task?.goal) return deriveSessionTitle(task.goal) || title;
+    }
+    return title;
+  };
+
+  const voiceSnapshot = (contextKey: TelegramContextKey): VoiceSessionsSnapshot => {
+    const guestGrant = requireVoiceAccess(contextKey);
+    const persisted = agentSessions.serialize();
+    const laneByKey = new Map(persisted.lanes.map(lane => [lane.laneKey, lane]));
+    const sessionById = new Map(persisted.sessions.map((s) => [s.id, s]));
+    const latestJobBySession = new Map<string, (typeof persisted.jobs)[number]>();
+    for (const job of persisted.jobs) {
+      const existing = latestJobBySession.get(job.sessionId);
+      if (!existing || job.updatedAt >= existing.updatedAt) {
+        latestJobBySession.set(job.sessionId, job);
+      }
+    }
+
+    const usedAtOf = (session: AgentSessionRecord): number =>
+      sessionUsedAt(session, latestJobBySession.get(session.id), sessionActivityById.get(session.id)?.at(-1)?.at);
+    const toEntry = (
+      session: AgentSessionRecord,
+      overrides: Partial<VoiceSessionEntry> = {},
+    ): VoiceSessionEntry => {
+      const job = latestJobBySession.get(session.id);
+      const lane = laneByKey.get(session.laneKey);
+      const model = typeof session.metadata?.model === "string" ? session.metadata.model : undefined;
+      const derivedStatus: VoiceSessionEntry["status"] =
+        session.status === "running"
+          ? "running"
+          : job && (job.status === "completed" || job.status === "failed" || job.status === "aborted")
+            ? job.status
+            : "idle";
+      const activityFromMap = sessionActivityById.get(session.id) ?? [];
+      const activityFromBuf = outputBuffer.list(session.id)
+        .filter((ev) => Boolean(ev.text?.trim()))
+        .slice(-5)
+        .map((ev) => ({ at: ev.createdAt, text: ev.text!.replace(/\s+/g, " ").trim().slice(0, 240) }));
+      const mergedActivity = [...activityFromMap, ...activityFromBuf]
+        .sort((a, b) => a.at - b.at)
+        .filter((item, idx, arr) => idx === 0 || arr[idx - 1].text !== item.text)
+        .slice(-5);
+      const latestAct = mergedActivity.at(-1);
+      const lastResult = session.status === "running" ? undefined : lookupSessionResult(session.id);
+      return {
+        id: session.id,
+        provider: session.provider,
+        agent: agentOfSession(session),
+        title: coordinatorTitle(session),
+        status: derivedStatus,
+        channel: chatLabelOf(session.laneKey),
+        isCurrentChat: deliveryLane(session.laneKey) === contextKey,
+        isSelected: session.laneKey === deliveryLane(session.laneKey) && lane?.selectedSessionId === session.id,
+        startedAt: job?.startedAt,
+        updatedAt: Math.max(usedAtOf(session), latestAct?.at ?? 0) || session.createdAt,
+        ...(lastResult ? { lastResult: lastResult.slice(0, 1200) } : {}),
+        ...(model ? { model } : {}),
+        ...(job?.error ? { error: job.error } : {}),
+        ...(latestAct ? { latestActivity: latestAct.text, latestActivityAt: latestAct.at, recentActivity: mergedActivity } : {}),
+        ...overrides,
+      };
+    };
+
+    // Strict guest isolation: a guest lane only ever sees its own lane's sessions and allowed agents.
+    if (guestGrant) {
+      const allowedSession = (s: AgentSessionRecord): boolean =>
+        deliveryLane(s.laneKey) === contextKey &&
+        guestGrant.agents.includes(agentOfSession(s));
+      const ownSessions = persisted.sessions.filter(allowedSession);
+      const runningMap = new Map<string, VoiceSessionEntry>();
+      const busy = busyProviders.get(contextKey);
+      const selected = agentSessions.getSelectedSession(contextKey);
+      if (busy) {
+        for (const provider of busy) {
+          const rec = selected && selected.provider === provider && allowedSession(selected)
+            ? selected
+            : ownSessions.find((s) => s.provider === provider && s.status === "running");
+          if (rec) runningMap.set(rec.id, toEntry(rec, { status: "running", channel: "WhatsApp" }));
+        }
+      }
+      for (const s of ownSessions) {
+        if (s.status === "running" && !runningMap.has(s.id)) {
+          runningMap.set(s.id, toEntry(s, { status: "running", channel: "WhatsApp" }));
+        }
+      }
+      const activeProvider = registry.getActiveProvider(contextKey);
+      const activeSession = selected && allowedSession(selected)
+        ? (runningMap.get(selected.id) ?? toEntry(selected, { isSelected: true, isCurrentChat: true, channel: "WhatsApp" }))
+        : undefined;
+      const recent = pickRecentSessions(ownSessions.map(session => ({
+        session, agent: agentOfSession(session), usedAt: usedAtOf(session), createdAt: session.createdAt, running: runningMap.has(session.id),
+      })), 10).map(({ session }) => runningMap.get(session.id) ?? toEntry(session, { channel: "WhatsApp" }));
+      return {
+        currentChat: "WhatsApp",
+        activeProvider,
+        activeSession,
+        running: [...runningMap.values()].sort((a, b) => (b.startedAt ?? b.updatedAt) - (a.startedAt ?? a.updatedAt)),
+        recent,
+        searchIndexReady: true,
+        indexedFiles: ownSessions.length,
+      };
+    }
+
+    const runningMap = new Map<string, VoiceSessionEntry>();
+    for (const [lane, turn] of runningCodexTurnByLane) {
+      if (!ownerLane(lane)) continue;
+      const rec = sessionById.get(turn.agentSessionId);
+      const id = rec?.id ?? turn.agentSessionId;
+      runningMap.set(id, rec
+        ? toEntry(rec, { status: "running", startedAt: turn.startedAt, channel: chatLabelOf(lane) })
+        : { id, provider: "codex", agent: "codex", title: "Codex session", status: "running", channel: chatLabelOf(lane), isCurrentChat: lane === contextKey, isSelected: true, startedAt: turn.startedAt, updatedAt: turn.startedAt });
+    }
+    for (const [, turn] of backgroundCodexTurns) {
+      if (!ownerLane(turn.contextKey)) continue;
+      const rec = sessionById.get(turn.agentSessionId);
+      const id = rec?.id ?? turn.agentSessionId;
+      runningMap.set(id, rec
+        ? toEntry(rec, { status: "running", startedAt: turn.startedAt, channel: `${chatLabelOf(turn.contextKey)} background`, isSelected: false })
+        : { id, provider: "codex", agent: "codex", title: "Codex background session", status: "running", channel: `${chatLabelOf(turn.contextKey)} background`, isCurrentChat: turn.contextKey === contextKey, isSelected: false, startedAt: turn.startedAt, updatedAt: turn.startedAt });
+    }
+    for (const [lane, turn] of runningClaudeTurnByLane) {
+      if (!ownerLane(lane)) continue;
+      const rec = sessionById.get(turn.agentSessionId);
+      const id = rec?.id ?? turn.agentSessionId;
+      runningMap.set(id, rec
+        ? toEntry(rec, { status: "running", startedAt: turn.startedAt, channel: chatLabelOf(lane) })
+        : { id, provider: "claude", agent: "claude", title: "Claude session", status: "running", channel: chatLabelOf(lane), isCurrentChat: lane === contextKey, isSelected: true, startedAt: turn.startedAt, updatedAt: turn.startedAt });
+    }
+    for (const [, turn] of backgroundClaudeTurns) {
+      if (!ownerLane(turn.contextKey)) continue;
+      const rec = sessionById.get(turn.agentSessionId);
+      const id = rec?.id ?? turn.agentSessionId;
+      runningMap.set(id, rec
+        ? toEntry(rec, { status: "running", startedAt: turn.startedAt, channel: `${chatLabelOf(turn.contextKey)} background`, isSelected: false })
+        : { id, provider: "claude", agent: "claude", title: "Claude background session", status: "running", channel: `${chatLabelOf(turn.contextKey)} background`, isCurrentChat: turn.contextKey === contextKey, isSelected: false, startedAt: turn.startedAt, updatedAt: turn.startedAt });
+    }
+    for (const [lane, providers] of busyProviders) {
+      if (!ownerLane(lane)) continue;
+      const selected = agentSessions.getSelectedSession(lane);
+      for (const provider of providers) {
+        const rec = selected && selected.provider === provider
+          ? selected
+          : agentSessions.listLaneSessions(lane).find((s) => s.provider === provider && s.status === "running");
+        const id = rec?.id ?? `${lane}:${provider}`;
+        if (!runningMap.has(id)) {
+          runningMap.set(id, rec
+            ? toEntry(rec, { status: "running", channel: chatLabelOf(lane) })
+            : { id, provider, agent: provider, title: `${provider} session`, status: "running", channel: chatLabelOf(lane), isCurrentChat: lane === contextKey, isSelected: true, updatedAt: Date.now() });
+        }
+      }
+    }
+    for (const session of persisted.sessions) {
+      if (!ownerLane(session.laneKey) || session.status !== "running") continue;
+      if (!runningMap.has(session.id)) {
+        runningMap.set(session.id, toEntry(session, { status: "running" }));
+      }
+    }
+
+    const activeProvider = registry.getActiveProvider(contextKey);
+    const selected = agentSessions.getSelectedSession(contextKey);
+    const activeSession: VoiceSessionEntry | undefined = selected
+      ? (runningMap.get(selected.id) ?? toEntry(selected, { isSelected: true, isCurrentChat: true }))
+      : undefined;
+
+    const visibleLanes = new Set(persisted.lanes.filter(lane => ownerLane(lane.laneKey)).map(lane => lane.laneKey));
+    // Rank first and describe only the winners: this runs for every live-call refresh.
+    const byNative = new Map<string, RankedSession & { session: AgentSessionRecord }>();
+    for (const session of persisted.sessions) {
+      const running = runningMap.has(session.id);
+      if (!visibleLanes.has(session.laneKey) || !session.providerSessionId && !running) continue;
+      const agent = agentOfSession(session);
+      const row = { session, agent, usedAt: usedAtOf(session), createdAt: session.createdAt, running };
+      const nativeKey = session.providerSessionId ? `${agent}:${session.providerSessionId}` : session.id;
+      const prev = byNative.get(nativeKey);
+      if (!prev || Number(running) - Number(prev.running) > 0 || running === prev.running && row.usedAt > prev.usedAt) {
+        byNative.set(nativeKey, row);
+      }
+    }
+    const recent = pickRecentSessions([...byNative.values()], 12)
+      .map(({ session }) => runningMap.get(session.id) ?? toEntry(session));
+
+    const searchStatus = sessionSearch?.status();
+    return {
+      currentChat: chatLabelOf(contextKey),
+      activeProvider,
+      activeSession,
+      running: [...runningMap.values()].sort((a, b) => (b.startedAt ?? b.updatedAt) - (a.startedAt ?? a.updatedAt)),
+      recent,
+      searchIndexReady: Boolean(searchStatus?.ready),
+      indexedFiles: searchStatus?.indexedFiles ?? 0,
+    };
+  };
+
+  // Contexts identify delivery. Worker state and selection are private to the session.
+  const workerStarts = new Map<string, (record: AgentSessionRecord) => void>();
+  const jobListeners = new Set<(record: AgentSessionRecord, text: string) => void>();
+  // Saved next to the session state, so "what did it find?" still works after a restart.
+  const resultsPath = path.join(config.workspace, ".telecode", "session-results.json");
+  const resultsBySession = loadSessionResults(resultsPath);
+  agentSessions.onJobChange = job => {
+    const record = agentSessions.getSession(job.sessionId);
+    if (!record) return;
+    if (job.status === "running") {
+      resultsBySession.delete(record.id);
+      sessionActivityById.delete(record.id);
+      if (record.providerSessionId) {
+        for (const sibling of agentSessions.listNativeHandles(record.provider, record.providerSessionId)) {
+          if (agentOfSession(sibling) === agentOfSession(record)) resultsBySession.delete(sibling.id);
+        }
+      }
+      workerStarts.get(job.laneKey)?.(record);
+      return;
+    }
+    coordinatedTurns.delete(record.id);
+    const result = finalByJob.get(job.id);
+    finalByJob.delete(job.id);
+    if (job.status === "completed" && result) {
+      resultsBySession.delete(record.id);
+      resultsBySession.set(record.id, { job: job.id, text: result });
+      if (resultsBySession.size > 64) resultsBySession.delete(resultsBySession.keys().next().value!);
+      saveSessionResults(resultsPath, resultsBySession);
+    }
+    const quotaHit = job.status === "failed" && isQuotaOrUsageLimitError(job.error);
+    const label = agentOfSession(record) + ", " + coordinatorTitle(record);
+    const text = quotaHit
+      ? label + " hit its usage limit. Say if you want me to continue it on another provider."
+      : label + ", " + job.status + (job.status === "completed" && result ? ". " + result.slice(0, 900) : job.status === "failed" && job.error ? ". " + job.error.slice(0, 200) : ".");
+    for (const listener of jobListeners) {
+      try { listener(record, text); } catch { /* A closed call must never affect job delivery. */ }
+    }
+  };
+
+  const mayAccess = (key: string, record: AgentSessionRecord): boolean => {
+    const grant = requireVoiceAccess(key);
+    return grant ? deliveryLane(record.laneKey) === key && record.provider !== "antigravity" &&
+      grant.agents.includes(agentOfSession(record)) : ownerLane(record.laneKey);
+  };
+  const searchTargets = new Map<string, { record: AgentSessionRecord; expires: number }>();
+  const resolvePermittedSession = (key: string, id?: string): AgentSessionRecord | undefined => {
+    if (!id) return;
+    const hit = searchTargets.get(id);
+    const target = agentSessions.getSession(id) ?? (hit && hit.expires > Date.now() && hit.record.laneKey === key ? hit.record : undefined);
+    if (!target || !mayAccess(key, target)) return;
+    if (!target.providerSessionId || target.status === "running") return target;
+    // A worker can be a second handle for a native conversation. Always address
+    // its actual in-flight job, never the chat's current selection.
+    const matches = agentSessions.listNativeHandles(target.provider, target.providerSessionId)
+      .filter(s => agentOfSession(s) === agentOfSession(target) && mayAccess(key, s))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    return matches.find(s => s.status === "running") ??
+      matches.find(s => deliveryLane(s.laneKey) !== s.laneKey && deliveryLane(s.laneKey) === deliveryLane(target.laneKey)) ?? target;
+  };
+  const identity = (record: AgentSessionRecord) => ({
+    sessionId: record.id, provider: record.provider, agent: agentOfSession(record),
+    title: coordinatorTitle(record),
+  });
+  // `retryable` means nothing was sent or started, so the coordinator may correct the call.
+  const refuse = (message: string): CoordinatorActionResult => ({ ok: false, retryable: true, message });
+  const missingTarget = refuse("I couldn't verify that session. Please name the session.");
+  const activateSessionCore = async (key: string, options: { sessionId?: string; index?: number }): Promise<CoordinatorActionResult> => {
+    const target = resolvePermittedSession(key, options.sessionId);
+    if (!target) return missingTarget;
+    const info = identity(target);
+    return { ok: true, action: "activated", ...info, message: "Connected to " + info.agent + ", " + info.title + "." };
+  };
+
+  const workerContext = (lane: string): Context => {
+    const { chatId, messageThreadId } = parseContextKey(lane);
+    requireVoiceAccess(lane);
+    const update: Update = {
+      update_id: ++syntheticUpdateId,
+      message: { message_id: ++syntheticMessageId, date: Math.floor(Date.now() / 1000),
+        chat: { id: chatId, type: "private", first_name: "TeleCode" },
+        from: { id: chatId, is_bot: false, first_name: "TeleCode" },
+        message_thread_id: messageThreadId, text: "" },
+    };
+    const port = bot.channels.portForContextKey(lane);
+    if (port) bot.channels.bindWorkerInput(update, port);
+    return new Context(update, bot.api, bot.botInfo);
+  };
+  const lookupSessionResult = (sessionId: string): string | undefined => {
+    const direct = resultsBySession.get(sessionId)?.text;
+    if (direct) return direct;
+    const rec = agentSessions.getSession(sessionId);
+    if (!rec?.providerSessionId) return undefined;
+    const agent = agentOfSession(rec);
+    for (const sibling of agentSessions.listNativeHandles(rec.provider, rec.providerSessionId)) {
+      if (sibling.id !== sessionId && sibling.providerSessionId === rec.providerSessionId && agentOfSession(sibling) === agent) {
+        const hit = resultsBySession.get(sibling.id)?.text;
+        if (hit) return hit;
+      }
+    }
+    return undefined;
+  };
+  /** The last answer as the provider itself stored it. */
+  const readStoredAnswer = async (target: AgentSessionRecord): Promise<string> => {
+    const id = target.providerSessionId;
+    if (!id) return "";
+    const history: Array<{ role: string; text: string }> = target.provider === "claude"
+      ? await readClaudeTranscriptHistory(id, [process.env.CLAUDE_CONFIG_DIR, config.claudeConfigDir], 10)
+      : target.provider === "codex" ? readThreadHistory(id, 6)
+        : target.provider === "antigravity" ? antigravity.getHistory(id)
+          : await hermes.getHistory(id, HermesController.profileOf(target), 10, 4_000);
+    return history.filter(m => m.role === "assistant").at(-1)?.text ?? "";
+  };
+  const launching = new Set<string>();
+  const workerPrompt = (text: string, isOwner: boolean, ownerApprovalQuote?: string) =>
+    formatCoordinatorWorkerPrompt(text, { isOwner, ownerApprovalQuote: isOwner ? ownerApprovalQuote : undefined });
+
+  const dispatchWorker = async (
+    key: string,
+    agent: string,
+    prompt: string,
+    target?: AgentSessionRecord,
+    workspace?: string,
+    ownerApprovalQuote?: string,
+    settings: SessionStartOptions = {},
+  ): Promise<CoordinatorActionResult> => {
+    const principal = coordinatorBackend.getPrincipal(key);
+    if (!principal.allowedAgents.includes(agent) || !prompt.trim() || (target && (!mayAccess(key, target) || agentOfSession(target) !== agent))) return missingTarget;
+    const provider = agent.startsWith("hermes") ? "hermes" : agent as AgentProviderKind;
+    if ((target || !principal.isOwner) && (settings.model != null || settings.reasoningEffort != null)) {
+      return refuse("Only the owner can choose settings, and only for a new session. Nothing was sent.");
+    }
+    const { model, reasoningEffort: effort } = settings;
+    if (model != null && !/^[a-z0-9][a-z0-9._:/-]{0,119}(?:\[1m\])?$/i.test(model)) {
+      return refuse(`"${model.slice(0, 60)}" is not a model ID or alias. No task was sent.`);
+    }
+    if (effort != null && (!/^[a-z][a-z0-9_-]{0,23}$/i.test(effort) ||
+        (provider === "claude" && !/^(low|medium|high|xhigh|max)$/.test(effort)) ||
+        (provider === "hermes" && !/^(none|minimal|low|medium|high|xhigh|max|ultra)$/.test(effort)) ||
+        (provider === "codex" && !isCodexReasoningEffort(effort)))) {
+      return refuse("Unsupported " + agent + " reasoning level. No task was sent.");
+    }
+    const origin = deliveryLane(target?.laneKey ?? key);
+    const lane = target && target.laneKey !== origin ? target.laneKey : origin + "#work-" + randomUUID().replaceAll("-", "").slice(0, 20);
+    const native = target?.providerSessionId;
+    if (target && !native && target.laneKey !== lane) return missingTarget;
+    const lock = agent + ":" + (native ?? lane);
+    if (launching.has(lock) || isBusy(lane)) return refuse("That session is already starting.");
+    if (provider === "codex" && runningCodexTurnByLane.size + backgroundCodexTurns.size >= maxParallelCodexTurns ||
+        provider === "claude" && runningClaudeTurnByLane.size + backgroundClaudeTurns.size >= maxParallelClaudeTurns) {
+      return refuse("The parallel turn limit for " + agent + " has been reached.");
+    }
+    const grant = requireVoiceAccess(key);
+    const home = grant?.workspace ?? target?.workspace ?? workspace ?? (provider === "claude" ? config.claudeWorkspace : config.workspace);
+    const ctx = workerContext(origin);
+    const { chatId, messageThreadId } = parseContextKey(origin);
+    const text = workerPrompt(prompt, principal.isOwner, target ? ownerApprovalQuote : undefined);
+    const opening = provider === "codex" && native ? { lane, threadId: native } : undefined;
+    const validate = () => {
+      const current = requireVoiceAccess(key);
+      if (current?.workspace !== grant?.workspace || current && !current.agents.includes(agent) ||
+          target && !mayAccess(key, target) || bot.channels.isChannel(ctx) && !bot.channels.authorized(ctx)) {
+        throw new Error("Access changed. Nothing was dispatched.");
+      }
+    };
+    launching.add(lock);
+    try {
+      if ((provider === "claude" || provider === "codex") && sessionBusyElsewhere(lane, provider === "claude" ? "claude" : "codex", native)) {
+        return refuse("The conversation is busy in another chat.");
+      }
+      if (opening) openingCodexSessions.add(opening);
+      const copy = target && target.laneKey !== lane
+        ? ensureAgentSessionRecord(lane, provider, { ...target, select: true }) : target;
+      let startText: string | undefined;
+      const started = new Promise<AgentSessionRecord>(resolve => workerStarts.set(lane, resolve));
+      const submit = async () => {
+        if (provider === "antigravity") {
+          const record = copy ? await antigravity.select(lane, copy) : await antigravity.fresh(lane, home, settings);
+          if (!target) startText = antigravity.startText(record);
+          validate();
+          antigravity.submitTo(ctx, record, text);
+        } else if (provider === "hermes") {
+          const record = copy ? await hermes.select(lane, copy) : await hermes.fresh(lane, home, hermesProfile(agent), settings);
+          if (!target) startText = hermes.startText(record);
+          validate();
+          if (agentOfSession(record) !== agent) throw new Error("Unexpected Hermes profile.");
+          await hermes.submitTo(ctx, record, text);
+        } else {
+          const input = bot.channels.prompt(ctx, text);
+          if (provider === "claude") {
+            if (copy && !claudeSessions.has(lane)) await resumeClaudeAgentSession(lane, copy);
+            else if (!copy) {
+              let choice = model;
+              if (model) {
+                const vendor = resolveVendorModel(model);
+                if (vendor) {
+                  if (!vendor.model.claude || !isVendorAvailable(vendor.vendor, { workspace: home })) {
+                    throw new SessionSettingError("That Claude model is unavailable. No task was sent.");
+                  }
+                  choice = vendor.model.slug;
+                } else if (!/^(opus|sonnet|haiku|fable|default)(\[1m\])?$/i.test(model)) {
+                  const row = findClaudeModelRow(model, await claudeModelCatalog(model));
+                  if (!row) throw new SessionSettingError("Unknown Claude model. Use /model for available choices.");
+                  choice = row.resolvedModel === model ? model : row.value;
+                } else choice = model.toLowerCase();
+              }
+              validate();
+              const fresh = await createFreshClaudeSession(lane, { workspace: home, model: choice, reasoningEffort: effort });
+              startText = await claudeStartText(fresh);
+            }
+            validate();
+            if (native && claudeSessions.get(lane)?.providerSessionId !== native) throw new Error("Claude resume failed.");
+            registry.setActiveProvider(lane, provider);
+            await handleClaudePrompt({ ctx, chatId, messageThreadId }, lane,
+              typeof input === "string" ? input : [input.text, input.stagedFileInstructions].filter(Boolean).join("\n\n"));
+          } else {
+            if (native) await claimProviderSession(lane, "codex", native);
+            const runtime = await registry.getOrCreate(lane, { deferThreadStart: true, skipThreadResume: true });
+            if (!native) {
+              runtime.prepareNewThread(home);
+              if (model) {
+                const vendor = resolveVendorModel(model);
+                const slug = vendor
+                  ? vendor.model.codex && isVendorAvailable(vendor.vendor, { workspace: home }) && vendor.model.slug
+                  : resolveModelSlug(model, runtime.listModels());
+                if (!slug) throw new SessionSettingError("Unknown or unavailable Codex model. Use /model for available choices.");
+                runtime.setModel(slug);
+              }
+              if (effort && isCodexReasoningEffort(effort)) {
+                const supported = reasoningEffortsForSession(runtime);
+                if (!supported.includes(effort)) throw new SessionSettingError("Supported reasoning levels for that model: " + supported.join(", ") + ".");
+                runtime.setReasoningEffort(effort);
+              }
+              updateSessionMetadata(lane, runtime);
+              startText = codexStartText(runtime.getInfo());
+            } else if (runtime.getInfo().threadId !== native) await runtime.switchSession(native);
+            if (native && runtime.getInfo().threadId !== native) throw new Error("Codex resume failed.");
+            registry.setActiveProvider(lane, provider);
+            validate();
+            await handleUserPrompt(ctx, lane, chatId, runtime, input);
+          }
+        }
+      };
+      // The provider may return immediately or wait until completion. A job
+      // registration is the only success receipt, independent of either behavior.
+      const submitPromise = submit();
+      submitPromise.catch(() => {});
+      const record = await Promise.race([started, submitPromise.then(() => undefined)]);
+      if (!record || record.provider !== provider) return { ok: false, message: "No job was registered by " + agent + "." };
+      if (agentSessions.getSession(record.id)?.status === "running") coordinatedTurns.set(record.id, key);
+      return { ok: true, action: target ? "sent" : "started", ...identity(record),
+        message: target ? "Sent to " + agent + ", " + identity(record).title + "." : startText ?? "Started a new " + agent + " session." };
+    } catch (error) {
+      if (error instanceof SessionSettingError) {
+        if (!target && registry.get(lane) && !agentSessions.listLaneSessions(lane).length) registry.remove(lane);
+        return refuse(error.message);
+      }
+      return { ok: false, message: "Could not start " + agent + ". Check the session and its permissions." };
+    } finally {
+      if (opening) openingCodexSessions.delete(opening);
+      launching.delete(lock);
+      workerStarts.delete(lane);
+    }
+  };
+
+  const runningTarget = (record: AgentSessionRecord) => {
+    const codex = [...runningCodexTurnByLane.values()].find(t => t.agentSessionId === record.id)?.runtime ??
+      [...backgroundCodexTurns].find(([, t]) => t.agentSessionId === record.id)?.[0];
+    const claude = [...runningClaudeTurnByLane.values()].find(t => t.agentSessionId === record.id)?.descriptorId ??
+      [...backgroundClaudeTurns].find(([, t]) => t.agentSessionId === record.id)?.[0];
+    return { codex, claude };
+  };
+
+  const sendOrSteerSessionCore = async (
+    key: string,
+    options: { sessionId?: string; index?: number; prompt: string; steerIfBusy?: boolean; ownerApprovalQuote?: string },
+  ): Promise<CoordinatorActionResult> => {
+    const principal = coordinatorBackend.getPrincipal(key);
+    const approvalQuote = principal.isOwner ? options.ownerApprovalQuote : undefined;
+    const target = resolvePermittedSession(key, options.sessionId);
+    if (!target || !options.prompt.trim()) return missingTarget;
+    if (target.status !== "running") return dispatchWorker(key, agentOfSession(target), options.prompt, target, undefined, approvalQuote);
+    const refused = refuse("That session is busy and did not accept a steer.");
+    if (options.steerIfBusy === false) return refused;
+    const { codex, claude } = runningTarget(target);
+    const text = workerPrompt(options.prompt, principal.isOwner, approvalQuote);
+    let queued = false;
+    if (target.provider === "codex" && codex?.steer) await codex.steer(text);
+    else if (target.provider === "claude" && claude && claudeAdapter?.streamInput) await claudeAdapter.streamInput(claude, { text });
+    else if (target.provider === "antigravity") {
+      if (!await antigravity.steerById(target.id, text)) return refused;
+    } else if (target.provider === "hermes") {
+      const outcome = await hermes.steerById(target.id, text);
+      if (outcome !== "redirected" && outcome !== "queued") return refused;
+      queued = outcome === "queued";
+    } else return refused;
+    if (agentSessions.getSession(target.id)?.status === "running") coordinatedTurns.set(target.id, key);
+    return { ok: true, action: queued ? "queued" : "steered", ...identity(target),
+      message: (queued ? "Queued for " : "Steered ") + agentOfSession(target) + ", " + identity(target).title + "." };
+  };
+
+  const stopSessionCore = async (key: string, options?: { sessionId?: string }): Promise<CoordinatorActionResult> => {
+    let id = options?.sessionId;
+    if (!id) {
+      // A coordinator has no selected worker. Never abort an unrelated
+      // foreground turn just because its provider is active in the chat.
+      const workers = [...coordinatedTurns].filter(([, origin]) => origin === key)
+        .map(([sessionId]) => resolvePermittedSession(key, sessionId))
+        .filter((record): record is AgentSessionRecord => record?.status === "running");
+      if (workers.length !== 1) return { ok: false, message: workers.length
+        ? "Which task should I stop? " + workers.map(record => identity(record).title).join(", ")
+        : "There is no running coordinator task in this chat." };
+      id = workers[0].id;
+    }
+    const target = resolvePermittedSession(key, id);
+    if (!target || target.status !== "running") return missingTarget;
+    const { codex, claude } = runningTarget(target);
+    let stopped = true;
+    if (target.provider === "codex" && codex) {
+      if (codex.getProcessingKind?.() === "goal" && codex.pauseActiveGoal) await codex.pauseActiveGoal();
+      else await codex.abort();
+      const turn = backgroundCodexTurns.get(codex);
+      if (turn) turn.stopRequested = true;
+    } else if (target.provider === "claude" && claude && claudeAdapter) await claudeAdapter.abort(claude);
+    else if (target.provider === "antigravity") stopped = await antigravity.stopById(target.id);
+    else if (target.provider === "hermes") stopped = await hermes.stopById(target.id);
+    else stopped = false;
+    return stopped ? { ok: true, action: "stopped", ...identity(target), message: "Stop requested for " + identity(target).title + "." }
+      : { ok: false, message: "That session has no running turn to stop." };
+  };
+
+  const pickAgentName = (pick: ProviderSessionPick): string => {
+    if (pick.provider === "hermes") {
+      if ("profile" in pick && typeof pick.profile === "string" && pick.profile) {
+        return hermesAgentName(pick.profile);
+      }
+      const id = providerSessionPickAgentId(pick);
+      if (id) {
+        const rec = agentSessions.getSession(id);
+        if (rec) return agentOfSession(rec);
+      }
+    }
+    return pick.provider;
+  };
+
+  bot.voiceSessions = {
+    snapshot: voiceSnapshot,
+    subscribe(key, listener, onProgress) {
+      requireVoiceAccess(key);
+      const deliver = (record: AgentSessionRecord, text: string) => {
+        if (mayAccess(key, record)) listener(record.id, text);
+      };
+      const progress = (record: AgentSessionRecord, text: string) => {
+        if (mayAccess(key, record)) onProgress?.(record.id, text);
+      };
+      jobListeners.add(deliver);
+      if (onProgress) progressListeners.add(progress);
+      return () => { jobListeners.delete(deliver); progressListeners.delete(progress); };
+    },
+
+    find: async (contextKey: TelegramContextKey, rawQuery: string): Promise<VoiceSessionSearchResult> => {
+      const query = rawQuery.trim();
+      if (!query) {
+        return { status: "empty", query: "", totalMatches: 0, matches: [], message: "Specify what words to search for in your sessions." };
+      }
+      // Strict guest isolation: guests only ever search their own lane's sessions in their allowed agents.
+      const guestGrant = requireVoiceAccess(contextKey);
+      if (guestGrant) {
+        const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+        const ownPicks = agentSessions.serialize().sessions.filter(s => mayAccess(contextKey, s))
+          .filter((session) => guestGrant.agents.includes(agentOfSession(session)))
+          .filter((session) => {
+            const hay = `${session.displayName ?? ""} ${session.provider} ${agentOfSession(session)} ${summaryOfSession(session.id) ?? ""}`.toLowerCase();
+            return terms.every((t) => hay.includes(t));
+          })
+          .map(providerSessionPickFromAgentSession)
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .slice(0, 10);
+        if (ownPicks.length === 0) {
+          return { status: "empty", query, totalMatches: 0, matches: [], message: `No sessions of yours matched "${query}".` };
+        }
+        const selectedId = agentSessions.getLane(contextKey)?.selectedSessionId;
+        return {
+          status: "ready",
+          query,
+          totalMatches: ownPicks.length,
+          matches: ownPicks.map((pick, idx) => {
+            const sid = providerSessionPickAgentId(pick);
+            return {
+              index: idx + 1,
+              ...(sid ? { sessionId: sid } : {}),
+              provider: pick.provider,
+              agent: pickAgentName(pick),
+              title: pick.title,
+              status: pick.status,
+              updatedAt: pick.updatedAt,
+              ...(sid ? { summary: summaryOfSession(sid) } : {}),
+              isCurrent: Boolean(selectedId && sid === selectedId),
+            };
+          }),
+          message: `Found ${ownPicks.length} of your session${ownPicks.length === 1 ? "" : "s"} matching "${query}".`,
+        };
+      }
+      // The task ledger survives a restart and identifies work hidden behind
+      // generic provider titles. Don't wait for two gateways on a known hit.
+      const taskGoals = matchingTaskGoals(query, bot.coordinator?.getTaskLedger("owner", contextKey) ?? []);
+      const discovery = refreshHermesSessionRows(contextKey, { maxAgeMs: 30_000 });
+      if (!taskGoals.size) await discovery;
+      else void discovery.catch(() => undefined);
+      const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+      const SEARCH_STOPWORDS = new Set([
+        "the", "and", "for", "with", "from", "that", "this", "near", "where", "about", "into",
+        "session", "sessions", "search", "find", "list", "check", "options", "results", "outcome",
+        "practices", "dishes", "city", "claude", "codex", "sonnet", "opus", "hermes", "antigravity",
+      ]);
+      const coreTerms = terms
+        .map((t) => t.replace(/[^a-z0-9_-]/gi, ""))
+        .filter((t) => t.length >= 3 && !SEARCH_STOPWORDS.has(t));
+      const hermesEntries = hermesSessionRows
+        .filter((row) => {
+          // Hermes has no transcript index and its titles are often just the agent name,
+          // so "social comments" has to match the agent "social" on one of its words.
+          const hay = `${row.title ?? ""} ${row.profile ?? ""} ${row.model ?? ""}`.toLowerCase();
+          return coreTerms.length ? coreTerms.some((t) => hay.includes(t)) : terms.every((t) => hay.includes(t));
+        })
+        .map((row) => ({
+          pick: {
+            kind: "hermes-session" as const,
+            provider: "hermes" as const,
+            title: cleanProviderSessionTitle(row.title || (row.profile ? `Hermes ${row.profile}` : "Hermes")),
+            workspace: config.workspace,
+            updatedAt: row.startedAt ?? 0,
+            createdAt: row.startedAt ?? 0,
+            status: "old" as const,
+            providerSessionId: row.id,
+            ...(row.profile ? { profile: row.profile } : {}),
+            ...(row.model ? { model: row.model } : {}),
+          },
+          snippet: row.profile ? `Hermes profile ${row.profile}` : "Hermes session",
+        }));
+
+      const agyEntries = antigravity.search(query).filter(({ record }) => mayAccess(contextKey, record))
+        .map(({ record, snippet, createdAt, updatedAt }) => ({
+          pick: { ...providerSessionPickFromAgentSession(record), createdAt, updatedAt }, snippet,
+        }));
+      const agySeenIds = new Set(agyEntries.map((e) => e.pick.providerSessionId ?? providerSessionPickAgentId(e.pick)));
+      const agyTitleEntries = agentSessions.serialize().sessions
+        .filter((s) => s.provider === "antigravity" && ownerLane(s.laneKey))
+        .filter((s) => !agySeenIds.has(s.providerSessionId ?? s.id))
+        .filter((s) => {
+          const hay = `${s.displayName ?? ""} ${s.workspace ?? ""}`.toLowerCase();
+          return terms.every((t) => hay.includes(t));
+        })
+        .map((s) => {
+          const rec = s;
+          return {
+            pick: providerSessionPickFromAgentSession(rec),
+            snippet: "Antigravity session title match",
+          };
+        });
+      agyEntries.push(...agyTitleEntries);
+
+      const status = sessionSearch?.status();
+      // Native matches and known titles remain usable during index warm-up.
+      if (status) void sessionSearch?.refresh().catch(() => undefined);
+      let result = status?.ready ? sessionSearch!.search(query, 30) : { hits: [], totalMatches: 0 };
+      if (status?.ready && result.hits.length === 0 && coreTerms.length > 0) {
+        const relaxedQueries: string[] = [];
+        if (coreTerms.length >= 2) relaxedQueries.push(coreTerms.slice(0, 2).join(" "));
+        for (const term of [...coreTerms].sort((a, b) => b.length - a.length)) {
+          relaxedQueries.push(term);
+        }
+        for (const rq of relaxedQueries) {
+          if (rq.toLowerCase() === query.trim().toLowerCase()) continue;
+          const retry = sessionSearch!.search(rq, 30);
+          if (retry.hits.length > 0) {
+            result = retry;
+            break;
+          }
+        }
+      }
+      const indexedEntries = buildSearchResultPicks(contextKey, result.hits, 30);
+      const all = agentSessions.serialize().sessions;
+      const seenKeys = new Set<string>();
+      for (const e of [...indexedEntries, ...agyEntries, ...hermesEntries]) {
+        const key = `${e.pick.provider}:${e.pick.providerSessionId ?? providerSessionPickAgentId(e.pick) ?? e.pick.title}`;
+        seenKeys.add(key);
+      }
+      const titleMatchTerms = coreTerms.length ? coreTerms : terms.filter((t) => t.length >= 3);
+      const latestJobAt = new Map<string, number>();
+      for (const job of agentSessions.listJobs()) latestJobAt.set(job.sessionId, Math.max(job.updatedAt, latestJobAt.get(job.sessionId) ?? 0));
+      const usedAt = (s: AgentSessionRecord): number => sessionUsedAt(s, { updatedAt: latestJobAt.get(s.id) ?? 0 });
+      const agentTitleEntries = titleMatchTerms.length
+        ? all
+          .filter((s) => ownerLane(s.laneKey))
+          .filter((s) => taskGoals.has(s.id) || s.provider === "hermes" || !seenKeys.has(`${s.provider}:${s.providerSessionId ?? s.id}`))
+          .map((s) => {
+            // The agent name, last note and last answer say what a session with a plain title is about.
+            const hay = [s.displayName, s.workspace, agentOfSession(s), sessionActivityById.get(s.id)?.at(-1)?.text,
+              resultsBySession.get(s.id)?.text].filter(Boolean).join(" ").toLowerCase();
+            const score = taskGoals.has(s.id) ? titleMatchTerms.length + 1 : titleMatchTerms.filter((t) => hay.includes(t)).length;
+            return { s, score };
+          })
+          .filter(({ score }) => score > 0)
+          .sort((a, b) => b.score - a.score || usedAt(b.s) - usedAt(a.s))
+          .slice(0, 6)
+          .map(({ s }) => ({
+            pick: { ...providerSessionPickFromAgentSession(s), updatedAt: usedAt(s) || s.createdAt },
+            snippet: taskGoals.get(s.id) || resultsBySession.get(s.id)?.text.replace(/\s+/g, " ").trim() || "Session title match",
+          }))
+        : [];
+      const offered = new Set<string>();
+      const titleScore = (pick: ProviderSessionPick) => taskGoals.has(providerSessionPickAgentId(pick) ?? "")
+        ? titleMatchTerms.length + 1 : titleMatchTerms.filter(t => pick.title.toLowerCase().includes(t)).length;
+      const combined = [...indexedEntries, ...agentTitleEntries, ...agyEntries, ...hermesEntries]
+        .filter(({pick}) => !all.some(s => s.provider === pick.provider && s.providerSessionId &&
+          s.providerSessionId === pick.providerSessionId && !ownerLane(s.laneKey)))
+        .sort((a, b) => titleScore(b.pick) - titleScore(a.pick) || b.pick.updatedAt - a.pick.updatedAt)
+        .filter(({ pick }) => {
+          const key = pickAgentName(pick) + ":" + (pick.providerSessionId ?? providerSessionPickAgentId(pick));
+          if (offered.has(key)) return false;
+          offered.add(key);
+          return true;
+        })
+        .slice(0, 10);
+
+      if (combined.length === 0) {
+        if (status && !status.ready) return {
+          status: "rebuilding", query, totalMatches: 0, matches: [],
+          message: "Session search is still indexing transcripts. Try again shortly.",
+        };
+        return {
+          status: "empty",
+          query,
+          totalMatches: 0,
+          matches: [],
+          message: `No sessions matched "${query}". Try fewer or different keywords.`,
+        };
+      }
+
+      const selectedSessionId = agentSessions.getLane(contextKey)?.selectedSessionId;
+      const matches: VoiceSessionMatch[] = combined.map((entry, idx) => {
+        const pick = entry.pick;
+        let sid = providerSessionPickAgentId(pick) ?? all.find(s => s.providerSessionId &&
+          s.providerSessionId === pick.providerSessionId && agentOfSession(s) === pickAgentName(pick) && mayAccess(contextKey, s))?.id;
+        if (sid) sid = resolvePermittedSession(contextKey, sid)?.id;
+        if (!sid && pick.providerSessionId) {
+          sid = "found-" + randomUUID();
+          searchTargets.set(sid, { expires: Date.now() + 15 * 60_000, record: {
+            id: sid, laneKey: contextKey, provider: pick.provider, providerSessionId: pick.providerSessionId,
+            displayName: pick.title, workspace: pick.workspace, createdAt: pick.updatedAt, updatedAt: pick.updatedAt,
+            status: "idle", metadata: pick.kind === "hermes-session" ? { profile: pick.profile } :
+              pick.kind === "claude-transcript" ? pick.metadata : undefined,
+          } });
+          if (searchTargets.size > 100) searchTargets.delete(searchTargets.keys().next().value!);
+        }
+        return {
+          index: idx + 1,
+          ...(sid ? { sessionId: sid } : {}),
+          provider: entry.pick.provider,
+          agent: pickAgentName(entry.pick),
+          title: entry.pick.title,
+          status: entry.pick.status,
+          updatedAt: entry.pick.updatedAt,
+          snippet: entry.snippet ? trimLine(entry.snippet, 160) : undefined,
+          isCurrent: Boolean(selectedSessionId && providerSessionPickAgentId(entry.pick) === selectedSessionId),
+        };
+      });
+      const totalMatches = Math.max(matches.length, offered.size);
+      return {
+        status: "ready",
+        query,
+        totalMatches,
+        matches,
+        message: `Found ${totalMatches} session${totalMatches === 1 ? "" : "s"} matching "${query}".`,
+      };
+    },
+
+    list: async (contextKey: TelegramContextKey, limit = 10): Promise<VoiceSessionListResult> => {
+      const snap = voiceSnapshot(contextKey);
+      const asMatch = (entry: VoiceSessionEntry, index: number): VoiceSessionMatch => ({
+        index, sessionId: entry.id, provider: entry.provider, agent: entry.agent, title: entry.title,
+        status: entry.status, updatedAt: entry.updatedAt, summary: entry.latestActivity, isCurrent: index === 0,
+      });
+      const items = snap.recent.filter(e => e.id !== snap.activeSession?.id)
+        .slice(0, limit).map((entry, i) => asMatch(entry, i + 1));
+      return { active: snap.activeSession ? asMatch(snap.activeSession, 0) : undefined, items,
+        message: "Found " + items.length + " other recent sessions." };
+    },
+
+    sendOrSteerSession: sendOrSteerSessionCore,
+    stopSession: stopSessionCore,
+    activateSession: activateSessionCore,
+  };
+
+  const describeCoordinatorSession = (key: string, id: string): CoordinatorSessionSummary | undefined => {
+    const target = resolvePermittedSession(key, id);
+    if (!target) return;
+    const result = lookupSessionResult(target.id);
+    return {
+      ...identity(target), status: target.status, channel: chatLabelOf(target.laneKey),
+      updatedAt: sessionUsedAt(target, agentSessions.listJobs(target.laneKey).find(job => job.sessionId === target.id)) || target.createdAt,
+      latestActivity: sessionActivityById.get(target.id)?.at(-1)?.text,
+      hasSavedOutput: Boolean(result || (target.providerSessionId && target.status !== "running")),
+      lastResult: result?.slice(0, 1200),
+    };
+  };
+
+  const coordinatorBackend: CoordinatorBackend = {
+    describeSession: describeCoordinatorSession,
+    getPrincipal: (contextKey: string): CoordinatorPrincipal => {
+      const grant = requireVoiceAccess(contextKey);
+      if (grant) {
+        return {
+          contextKey,
+          isOwner: false,
+          ...(grant.name ? { guestName: grant.name } : {}),
+          allowedAgents: grant.agents.filter(agent => agent !== "antigravity" && agent !== "agy"),
+        };
+      }
+      const agents: string[] = ["codex"];
+      if (config.enableClaudeProvider) agents.push("claude");
+      if (config.enableAntigravityProvider) agents.push("antigravity");
+      {
+        agents.push("hermes");
+        for (const profile of hermes.profiles()) {
+          const named = hermesAgentName(profile);
+          if (!agents.includes(named)) agents.push(named);
+        }
+      }
+      return { contextKey, isOwner: true, allowedAgents: agents };
+    },
+
+    listSessions: async (contextKey: string, limit = 12) => {
+      const listed = await bot.voiceSessions!.list(contextKey, limit);
+      const snap = voiceSnapshot(contextKey);
+      const byId = new Map<string, VoiceSessionEntry>();
+      if (snap.activeSession) byId.set(snap.activeSession.id, snap.activeSession);
+      for (const s of [...snap.running, ...snap.recent]) byId.set(s.id, s);
+      const mapMatch = (m: VoiceSessionMatch): CoordinatorSessionSummary => {
+        const entry = m.sessionId ? byId.get(m.sessionId) : undefined;
+        const storedResult = m.sessionId ? lookupSessionResult(m.sessionId) : undefined;
+        const rec = m.sessionId ? agentSessions.getSession(m.sessionId) : undefined;
+        const status = entry?.status ?? m.status;
+        return {
+          index: m.index,
+          sessionId: m.sessionId ?? `${m.provider}:${m.index}`,
+          provider: m.provider,
+          agent: m.agent ?? entry?.agent ?? m.provider,
+          title: m.title,
+          status,
+          channel: entry?.channel ?? snap.currentChat,
+          updatedAt: m.updatedAt,
+          startedAt: entry?.startedAt,
+          isCurrent: m.isCurrent,
+          summary: m.summary ?? entry?.latestActivity,
+          latestActivity: entry?.latestActivity,
+          ...(storedResult ? { lastResult: storedResult.slice(0, 1200) } : {}),
+          ...(storedResult || (status !== "running" && Boolean(rec?.providerSessionId)) ? { hasSavedOutput: true } : {}),
+          recentActivity: entry?.recentActivity,
+          error: entry?.error,
+        };
+      };
+      return {
+        active: listed.active ? mapMatch(listed.active) : undefined,
+        items: listed.items.map(mapMatch),
+      };
+    },
+
+    searchSessions: async (contextKey: string, query: string) => {
+      const found = await bot.voiceSessions!.find(contextKey, query);
+      return {
+        status: found.status,
+        totalMatches: found.totalMatches,
+        message: found.message,
+        matches: found.matches.map((m) => ({
+          index: m.index,
+          sessionId: m.sessionId,
+          provider: m.provider,
+          agent: m.agent ?? m.provider,
+          title: m.title,
+          status: m.status,
+          updatedAt: m.updatedAt,
+          snippet: m.snippet ?? m.summary,
+          isCurrent: m.isCurrent,
+        })),
+      };
+    },
+
+    readSessionStatus: async (contextKey: string, options?: { sessionId?: string; filter?: string }) => {
+      if (options?.sessionId && !lookupSessionResult(options.sessionId)) {
+        const target = resolvePermittedSession(contextKey, options.sessionId);
+        const stored = target && target.status !== "running" ? await readStoredAnswer(target) : "";
+        if (target && stored.trim()) resultsBySession.set(target.id, { job: "disk", text: stored.slice(0, 24_000) });
+      }
+      const snap = voiceSnapshot(contextKey);
+      const filterTerms = options?.filter?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+      const toSummary = (e: VoiceSessionEntry): CoordinatorSessionSummary => {
+        const storedResult = lookupSessionResult(e.id);
+        const rec = agentSessions.getSession(e.id);
+        const hasSavedOutput = Boolean(storedResult || (e.status !== "running" && rec?.providerSessionId));
+        return {
+          sessionId: e.id,
+          provider: e.provider,
+          agent: e.agent ?? e.provider,
+          title: e.title,
+          status: e.status,
+          channel: e.channel,
+          updatedAt: e.updatedAt,
+          startedAt: e.startedAt,
+          isCurrent: e.isSelected && e.isCurrentChat,
+          summary: e.latestActivity,
+          latestActivity: e.latestActivity,
+          ...(storedResult ? { lastResult: storedResult.slice(0, 1200) } : {}),
+          ...(hasSavedOutput ? { hasSavedOutput: true } : {}),
+          recentActivity: e.recentActivity,
+          error: e.error,
+          model: e.model,
+        };
+      };
+      const requested = options?.sessionId ? describeCoordinatorSession(contextKey, options.sessionId) : undefined;
+      const matchesEntry = (e: VoiceSessionEntry): boolean => {
+        if (options?.sessionId && e.id !== requested?.sessionId) return false;
+        if (!filterTerms.length) return true;
+        const hay = `${e.provider} ${e.agent ?? ""} ${e.title} ${e.channel} ${e.latestActivity ?? ""}`.toLowerCase();
+        return filterTerms.every((t) => hay.includes(t));
+      };
+      const running = snap.running.filter(matchesEntry).map(toSummary);
+      const recent = snap.recent.filter(matchesEntry).map(toSummary);
+      const active = snap.activeSession && matchesEntry(snap.activeSession) ? toSummary(snap.activeSession) : undefined;
+      if (requested && !filterTerms.length && !running.length && !recent.length && !active) {
+        (requested.status === "running" ? running : recent).push(requested);
+      }
+      return {
+        active,
+        running,
+        recent,
+        message: running.length
+          ? `${running.length} running session${running.length === 1 ? "" : "s"} found.`
+          : requested ? requested.title + " is " + requested.status + "."
+          : "No matching sessions are currently running.",
+      };
+    },
+
+    readSessionOutput: async (contextKey: string, options: { sessionId: string; maxChars?: number }) => {
+      const target = resolvePermittedSession(contextKey, options.sessionId);
+      if (!target) {
+        return { ok: false, message: "I could not verify that session. Please check the session name or ID." };
+      }
+      if (target.status === "running") {
+        return { ok: true, ...identity(target), status: "running", output: "", truncated: false,
+          message: "Still running. Use session status for progress. There is no final answer for this turn yet." };
+      }
+      const limit = Math.max(400, Math.min(16_000, options.maxChars ?? 6_000));
+      // Only an answer that arrived in this process is known to be the newest one. A saved
+      // copy may be older than work done since, so ask the provider's own history first.
+      const live = resultsBySession.get(target.id);
+      let raw = live && live.job !== "disk" ? live.text : await readStoredAnswer(target) || lookupSessionResult(target.id) || "";
+      if (!raw) {
+        raw = outputBuffer.list(target.id).filter(ev => ev.kind === "final" && ev.text?.trim()).at(-1)?.text ?? "";
+      }
+      if (raw.trim() && (!live || live.job === "disk")) {
+        resultsBySession.set(target.id, { job: "disk", text: raw.slice(0, 24_000) });
+      }
+      const info = identity(target);
+      if (!raw.trim()) {
+        return {
+          ok: true,
+          ...info,
+          status: target.status,
+          output: "",
+          truncated: false,
+          message: `No saved final output is available yet for ${info.agent} ("${info.title}", status: ${target.status}).`,
+        };
+      }
+      const truncated = raw.length > limit;
+      const output = truncated ? raw.slice(0, limit) : raw;
+      return {
+        ok: true,
+        ...info,
+        status: target.status,
+        output,
+        truncated,
+        message: truncated ? `Returning first ${limit} of ${raw.length} characters from ${info.title}.` : `Returning full output from ${info.title}.`,
+      };
+    },
+
+    startSession: async (contextKey, options) => {
+      const principal = coordinatorBackend.getPrincipal(contextKey);
+      const resolved = resolvePermittedAgent(options.agent, principal.allowedAgents);
+      if (!resolved) {
+        return refuse(`Agent "${options.agent}" is not permitted.`);
+      }
+      return dispatchWorker(contextKey, resolved, options.prompt, undefined, undefined, undefined, {
+        model: options.model, reasoningEffort: options.reasoningEffort,
+      });
+    },
+
+    sendOrSteerSession: sendOrSteerSessionCore,
+    stopSession: stopSessionCore,
+    activateSession: activateSessionCore,
+    continueSessionOnAgent: async (
+      contextKey: string,
+      options: { sourceSessionId: string; targetAgent: string; extraInstructions?: string },
+    ): Promise<CoordinatorActionResult> => {
+      const principal = coordinatorBackend.getPrincipal(contextKey);
+      const source = resolvePermittedSession(contextKey, options.sourceSessionId);
+      if (!source) {
+        return refuse(`Source session "${options.sourceSessionId}" was not found or is not accessible.`);
+      }
+      const targetAgent = resolvePermittedAgent(options.targetAgent, principal.allowedAgents);
+      if (!targetAgent) {
+        return refuse(`Target agent "${options.targetAgent}" is not permitted.`);
+      }
+      const sourceAgent = agentOfSession(source);
+      if (targetAgent === sourceAgent) {
+        return sendOrSteerSessionCore(contextKey, {
+          sessionId: source.id, prompt: options.extraInstructions || "Continue the current task.",
+        });
+      }
+      if (!principal.isOwner || sourceAgent.startsWith("hermes:") || targetAgent.startsWith("hermes:")) {
+        return refuse("Restricted profiles require a fresh task with explicit instructions. No history was shared.");
+      }
+      const sourceTitle = cleanProviderSessionTitle(source.displayName || `${sourceAgent} session`);
+
+      // Gather recent transcript messages and activity from the exhausted/source session.
+      const contextLines: string[] = [];
+      if (source.provider === "claude" && source.providerSessionId) {
+        const hist = await readClaudeTranscriptHistory(
+          source.providerSessionId,
+          [process.env.CLAUDE_CONFIG_DIR, config.claudeConfigDir],
+          6,
+        );
+        for (const m of hist) {
+          contextLines.push(`${m.role === "user" ? "User" : "Assistant"}: ${m.text.replace(/\s+/g, " ").trim().slice(0, 320)}`);
+        }
+      } else if (source.provider === "codex" && source.providerSessionId) {
+        const hist = readThreadHistory(source.providerSessionId, 6);
+        for (const m of hist) {
+          contextLines.push(`${m.role === "user" ? "User" : "Assistant"}: ${m.text.replace(/\s+/g, " ").trim().slice(0, 320)}`);
+        }
+      } else if (source.provider === "antigravity" && source.providerSessionId) {
+        const hist = antigravity.getHistory(source.providerSessionId).slice(-6);
+        for (const m of hist) {
+          contextLines.push(`${m.role === "user" ? "User" : "Assistant"}: ${m.text.replace(/\s+/g, " ").trim().slice(0, 320)}`);
+        }
+      } else if (source.provider === "hermes" && source.providerSessionId) {
+        const hist = await hermes.getHistory(source.providerSessionId, HermesController.profileOf(source), 6, 4_000);
+        for (const m of hist) {
+          contextLines.push(`${m.role === "user" ? "User" : "Assistant"}: ${m.text.replace(/\s+/g, " ").trim().slice(0, 320)}`);
+        }
+      }
+      const recentActs = sessionActivityById.get(source.id)?.slice(-4) ?? [];
+      for (const act of recentActs) {
+        contextLines.push(`Recent note: ${act.text.slice(0, 240)}`);
+      }
+      const bufLines = outputBuffer.list(source.id)
+        .filter((ev) => Boolean(ev.text?.trim()))
+        .slice(-3)
+        .map((ev) => `Output: ${ev.text!.replace(/\s+/g, " ").trim().slice(0, 240)}`);
+      if (!contextLines.length && bufLines.length) contextLines.push(...bufLines);
+
+      const compactContext = contextLines.join("\n").slice(0, 2200) || "(No transcript lines captured; inspect the workspace state first.)";
+      const handoffPrompt = [
+        `Continuing work from ${sourceAgent} session "${sourceTitle}" (workspace: ${source.workspace || config.workspace}) after a provider handoff.`,
+        "Recent session context:",
+        compactContext,
+        options.extraInstructions ? `Additional user instructions: ${options.extraInstructions}` : "",
+        "Review where the previous session left off, verify workspace state if needed, and continue cleanly without duplicating completed work.",
+      ].filter(Boolean).join("\n\n");
+
+      const result = await dispatchWorker(contextKey, targetAgent, handoffPrompt, undefined, source.workspace);
+      return result.ok ? { ...result, action: "handed_off", message: "Handed off " + sourceTitle + ".\n" + result.message } : result;
+    },
+    changeVoice: async (contextKey: string, voice?: string) => {
+      if (!bot.voiceSettingsHandler) {
+        return { ok: false, message: "Voice settings are not connected on this bridge." };
+      }
+      return await bot.voiceSettingsHandler(contextKey, voice);
+    },
+  };
+
+  bot.coordinator = new TeleCodeCoordinator(coordinatorBackend, {
+    statePath: path.join(config.workspace, ".telecode", "coordinator-state.json"),
+  });
+
+  // Telegram delivers updates one at a time, so a turn must not hold up every other
+  // chat while the model thinks. Turns within one chat still run in order.
+  const coordinatorChatTurns = new Map<TelegramContextKey, Promise<void>>();
+  const runCoordinatorChatTurn = (ctx: Context, contextKey: TelegramContextKey, utterance: string): void => {
+    const channel: "telegram" | "whatsapp" = bot.channels.isChannel(ctx) ? "whatsapp" : "telegram";
+    const say = async (text: string) => { await safeReply(ctx, formatTelegramHTML(text), { fallbackText: text }); };
+    const typing = () => void ctx.api.sendChatAction(ctx.chat!.id, "typing").catch(() => {});
+    const turn = async (): Promise<void> => {
+      typing();
+      const typingTimer = setInterval(typing, 4_500);
+      try {
+        const result = await bot.coordinator!.handleTurn({
+          contextKey,
+          utterance,
+          channel,
+          onLateFailure: (message) => void say(message).catch((error) => console.warn("Coordinator follow-up not delivered:", error)),
+        });
+        await say(result.fallbackUsed ? `${result.reply}\n\n(Coordinator fallback used: ${result.modelUsed})` : result.reply);
+      } catch (error) {
+        console.warn("Coordinator turn failed:", error);
+        await say(describeCoordinatorFailure(error, utterance));
+      } finally {
+        clearInterval(typingTimer);
+      }
+    };
+    const queued = (coordinatorChatTurns.get(contextKey) ?? Promise.resolve()).then(turn)
+      .catch((error) => console.error("Coordinator reply not delivered:", error))
+      .finally(() => { if (coordinatorChatTurns.get(contextKey) === queued) coordinatorChatTurns.delete(contextKey); });
+    coordinatorChatTurns.set(contextKey, queued);
+  };
+
   return bot;
 }
 
@@ -10982,6 +12883,8 @@ export async function registerCommands(bot: Bot<Context>): Promise<void> {
     { command: "claude", description: "Switch this context to Claude Code" },
     { command: "hermes", description: "Switch this context to Hermes" },
     { command: "codex", description: "Switch this context to Codex" },
+    { command: "coordinator", description: "Coordinate tasks across sessions & agents" },
+    { command: "call", description: "Call me on WhatsApp in this session" },
     { command: "provider", description: "Show or set default provider" },
     { command: "jobs", description: "Show provider jobs in this lane" },
     { command: "alljobs", description: "Show provider jobs across lanes" },
@@ -10995,6 +12898,7 @@ export async function registerCommands(bot: Bot<Context>): Promise<void> {
     { command: "session", description: "Current thread details" },
     { command: "status", description: "Current thread details" },
     { command: "usage", description: "Codex limits & reset times" },
+    { command: "limit_reset", description: "Check or redeem Codex/Claude limit resets" },
     { command: "mcp", description: "Toggle optional Codex MCP integrations" },
     { command: "backend", description: "Show or reset backend" },
     { command: "verbosity", description: "Set progress delivery" },
@@ -11535,7 +13439,7 @@ const CLAUDE_UPLOAD_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 async function pruneClaudeInbox(inboxRoot: string): Promise<void> {
   const cutoff = Date.now() - CLAUDE_UPLOAD_MAX_AGE_MS;
   for (const entry of await readdir(inboxRoot)) {
-    if (!entry.startsWith("claude-")) {
+    if (!entry.startsWith("claude-") && !entry.startsWith("hermes-")) {
       continue;
     }
     const dir = path.join(inboxRoot, entry);
@@ -12186,13 +14090,16 @@ function commandNameFromSlashLine(text: string): string | undefined {
   return match?.[1]?.trim().toLowerCase().replace(/_/g, "-");
 }
 
-function applyAgentSessionRepairs(manager: AgentSessionManager, filePath: string): void {
+function applyAgentSessionRepairs(
+  manager: AgentSessionManager, registry: SessionRegistry, claude: ClaudeSessionStateIndex | undefined, filePath: string,
+): void {
   if (!existsSync(filePath)) {
     return;
   }
   try {
     const parsed = JSON.parse(readFileSync(filePath, "utf8")) as {
       version?: number;
+      removedClaudeWorkers?: Array<{ laneKey: string; nativeId: string }>;
       sessions?: Array<{
         id?: string;
         providerSessionId?: string;
@@ -12201,6 +14108,15 @@ function applyAgentSessionRepairs(manager: AgentSessionManager, filePath: string
     };
     if (parsed.version !== 1) {
       return;
+    }
+    for (const { laneKey, nativeId } of parsed.removedClaudeWorkers ?? []) {
+      if (typeof laneKey !== "string" || typeof nativeId !== "string") continue;
+      const context = registry.listContexts().find(c => c.contextKey === laneKey);
+      const pointer = claude?.get(laneKey);
+      if (context?.threadId || (pointer && pointer.sessionId !== nativeId)) continue;
+      if (!manager.forgetDeletedClaudeWorker(laneKey, nativeId)) continue;
+      if (pointer) claude?.remove(laneKey);
+      if (context) registry.remove(laneKey);
     }
     for (const repair of parsed.sessions ?? []) {
       if (!repair.id || !manager.getSession(repair.id)) {
@@ -12376,7 +14292,8 @@ function resolveCodexThreadTitle(thread: CodexThreadRecord): string {
   // auto-title of an old thread whose prompt led with the instruction. The stored
   // copy is truncated, so cleanSessionTitle's full-pattern strip never matches it
   // and it must be detected on the raw text.
-  const storedIsTruncatedBoilerplate = (thread.title ?? "").startsWith(OUTPUT_FILES_INSTRUCTION_PREFIX);
+  const storedIsTruncatedBoilerplate = (thread.title ?? "").startsWith(OUTPUT_FILES_INSTRUCTION_PREFIX)
+    || /^(?:Relayed from Anthony |Coordinator request\.)/i.test(thread.title ?? "");
   const storedLooksAutomatic = !storedTitle ||
     storedTitle === "(untitled)" ||
     storedIsTruncatedBoilerplate ||
@@ -12520,22 +14437,15 @@ function formatProviderSessionPickLine(index: number | "current", pick: Provider
   return `${prefix} ${formatProviderDisplayName(pick.provider)}${selected}${running}${old}, ${dates}, ${workspace}: ${title}`;
 }
 
-function formatProviderSessionSelectionMessage(session: AgentSessionRecord, listNumber?: number): string {
+/** The switch notice: which session, then the shared model line. Two lines, nothing else. */
+function formatProviderSessionSelectionMessage(session: AgentSessionRecord, listNumber?: number, model?: string): string {
   const providerName = formatProviderDisplayName(session.provider);
-  const lines = [
-    `Selected ${listNumber ? `#${listNumber}: ` : ""}${providerName}.`,
-    `Name: ${cleanProviderSessionTitle(session.displayName || providerName)}`,
-    `Workspace: ${session.workspace}`,
-    `Status: ${session.status}`,
-    "Use /session for technical details.",
-  ];
-
-  return lines.join("\n");
+  const name = cleanProviderSessionTitle(session.displayName || providerName);
+  return `Selected ${listNumber ? `#${listNumber} ` : ""}${providerName}: ${name}.${session.status === "running" ? " Still working." : ""}${model ? "\n" + model : ""}`;
 }
 
-function formatBriefProviderSessionSelection(session: AgentSessionRecord): string {
-  const name = cleanProviderSessionTitle(session.displayName || session.provider);
-  return `Selected ${formatProviderDisplayName(session.provider)}: ${name}. ${session.status === "running" ? "Still working." : "Ready."}`;
+function formatBriefProviderSessionSelection(session: AgentSessionRecord, model?: string): string {
+  return formatProviderSessionSelectionMessage(session, undefined, model);
 }
 
 function shortSessionLabel(sessionId: string): string {
@@ -12634,7 +14544,8 @@ function scanClaudeTranscriptLines(
     }
 
     if (entry.type === "ai-title" && typeof entry.aiTitle === "string" && entry.aiTitle.trim()) {
-      scan.explicitTitle = cleanProviderSessionTitle(entry.aiTitle);
+      const title = cleanProviderSessionTitle(entry.aiTitle);
+      if (!isGenericClaudeTranscriptTitle(title)) scan.explicitTitle = title;
     }
 
     if (entry.type === "custom-title" && typeof entry.customTitle === "string") {
@@ -12829,7 +14740,7 @@ function shouldPreferClaudeTranscriptTitle(current: string | undefined, transcri
 }
 
 function isGenericClaudeTranscriptTitle(title: string): boolean {
-  return /^(?:telecode|telecodex)(?:\s+\S+)?$/i.test(title) || title.toLowerCase() === "claude code";
+  return /^(?:telecode|telecodex)(?:\s+\S+)?$/i.test(title) || /^(?:claude code|coordinator request)$/i.test(title);
 }
 
 function cleanProviderSessionTitle(title: string): string {

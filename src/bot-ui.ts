@@ -42,6 +42,7 @@ export function renderHelpMessage(): DualText {
         ["/session", "Current thread details"],
         ["/status", "Alias for /session"],
         ["/usage", "Codex limits & reset times"],
+        ["/limit_reset [codex|claude|all]", "Check or redeem Codex/Claude limit resets"],
         ["/mcp", "Show Codex MCP tools state"],
         ["/mcp on|off", "Toggle browser/computer-use tools"],
         ["/backend", "Show or switch backend"],
@@ -255,6 +256,11 @@ export function cleanSessionTitle(title: string): string {
     const boundary = /\b(?:Owner|Guest) message(?: follows)?:\s*/i.exec(normalized);
     normalized = boundary ? normalized.slice(boundary.index + boundary[0].length) : "";
   }
+  // Worker prompts start with a routing notice. Use the actual request in
+  // lists and search, including transcripts written by earlier bridges.
+  normalized = normalized.replace(
+    /^(?:Relayed from Anthony via Coordinator\.|Relayed from Anthony \(verified owner channel\)\.|Coordinator request\.)[^\r\n]*\r?\n\s*/i, "",
+  );
   normalized = normalized
     .replace(/\r?\n\s*TeleCode channel context:[\s\S]*$/, "")
     .replace(/\r?\n\s*Output files:\s*write any files the user should receive to\s+[^\r\n]*[\\/]out\b[^\r\n]*\s*$/i, "")

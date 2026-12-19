@@ -1,3 +1,4 @@
+import { deliveryLane } from "./context-key.js";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { InputFile, type Api, type Bot, type Context } from "grammy";
@@ -142,6 +143,14 @@ export class ChannelRouter {
     await bot.handleUpdate(update);
   }
 
+  /** Bind transport instructions without replaying a message through menus or commands. */
+  bindWorkerInput(update: Update, port: ChannelPort): void {
+    if (!update.message || this.ports.get(update.message.chat.id) !== port || !port.authorize()) {
+      throw new Error("Channel is unavailable or no longer authorized.");
+    }
+    this.inputs.set(update, { port });
+  }
+
   authorized(ctx: Context): boolean { return this.inputs.get(ctx.update)?.port.authorize() === true; }
   label(ctx: Context): string { return this.inputs.get(ctx.update)?.port.label ?? "Telegram"; }
   isChannel(ctx: Context): boolean { return this.inputs.has(ctx.update); }
@@ -153,6 +162,18 @@ export class ChannelRouter {
     return { imagePaths: input?.imagePaths ?? [], filePaths: input?.filePaths ?? [] };
   }
   grant(ctx: Context): ChannelGrant | undefined { return this.inputs.get(ctx.update)?.port.grant; }
+  /** Synchronous guest-grant lookup by TeleCode contextKey (safe before any message has been dispatched). */
+  grantForContextKey(contextKey: string): ChannelGrant | undefined {
+    return this.portForContextKey(contextKey)?.grant;
+  }
+  /** Synchronous ChannelPort lookup by TeleCode contextKey. */
+  portForContextKey(contextKey: string): ChannelPort | undefined {
+    const rawId = deliveryLane(contextKey).split(":")[0];
+    if (!rawId) return undefined;
+    const chatId = Number(rawId);
+    if (!Number.isSafeInteger(chatId)) return undefined;
+    return this.ports.get(chatId);
+  }
   reactionsEnabled(ctx: Context): boolean { return this.inputs.get(ctx.update)?.port.reactionsEnabled?.() === true; }
   reactionSetting(ctx: Context, enabled?: boolean): boolean {
     const port = this.inputs.get(ctx.update)?.port;

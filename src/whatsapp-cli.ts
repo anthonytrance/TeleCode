@@ -3,7 +3,16 @@ import { createServer } from "node:net";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { loadConfig } from "./config.js";
-import { initializeWhatsApp, readWhatsAppConfig, whatsappDirectory } from "./whatsapp/config.js";
+import {
+  CHATGPT_LIVE_VOICES,
+  DEFAULT_CHATGPT_LIVE_VOICE,
+  effectiveWhatsAppBackend,
+  initializeWhatsApp,
+  normalizeChatGptLiveVoice,
+  readWhatsAppConfig,
+  validateWhatsAppConfig,
+  whatsappDirectory,
+} from "./whatsapp/config.js";
 import { GowaClient } from "./whatsapp/gowa.js";
 import { localJsonRequest } from "./whatsapp/http.js";
 
@@ -14,13 +23,14 @@ async function main(): Promise<void> {
       workspace: { type: "string" }, number: { type: "string" }, owner: { type: "string" },
       "owner-chat": { type: "string" }, to: { type: "string" }, "text-file": { type: "string" },
       file: { type: "string", multiple: true }, caption: { type: "string" }, requested: { type: "boolean" },
-      chat: { type: "string" }, message: { type: "string" }, search: { type: "string" }, offset: { type: "string" },
+      chat: { type: "string" }, message: { type: "string" }, "message-file": { type: "string" },
+      voice: { type: "string" }, search: { type: "string" }, offset: { type: "string" },
       approved: { type: "boolean" }, help: { type: "boolean" },
     },
   });
   const command = positionals[0];
   if (!command || values.help) {
-    console.log("TeleCode WhatsApp: init --number TEST --owner ACTUAL; configure-gowa; pair-code; pair-qr; status; chats; messages --chat JID; download --chat JID --message ID; draft --to NUMBER (--text-file FILE | --file FILE [--file FILE]) [--caption TEXT] [--owner-chat JID]; deliver --owner-chat JID --file FILE --requested; confirm DRAFT_ID --approved. All commands accept --workspace DIR. The normal TeleCode bridge starts the listener and the native connector once the configuration exists.");
+    console.log("TeleCode WhatsApp: init --number TEST --owner ACTUAL; backend baileys|gowa; voice [NAME]; call [--to NUMBER] [--message TEXT | --message-file FILE] [--voice NAME]; configure-gowa; pair-code; pair-qr; status; chats; messages --chat JID; download --chat JID --message ID; draft --to NUMBER (--text-file FILE | --file FILE [--file FILE]) [--caption TEXT] [--owner-chat JID]; deliver --owner-chat JID --file FILE --requested; confirm DRAFT_ID --approved. All commands accept --workspace DIR. The normal TeleCode bridge starts the listener and connector once configured.");
     return;
   }
   const workspace = path.resolve(values.workspace ?? loadConfig().workspace);
@@ -40,6 +50,39 @@ async function main(): Promise<void> {
   }
   const config = readWhatsAppConfig(directory);
   if (!config) throw new Error("Run WhatsApp init first.");
+  if (command === "backend") {
+    const target = positionals[1];
+    if (target !== "baileys" && target !== "gowa") throw new Error("Use: backend baileys | backend gowa");
+    const next = validateWhatsAppConfig({ ...config, backend: target });
+    writeFileSync(path.join(directory, "config.json"), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+    console.log(`WhatsApp backend set to ${target}. Restart TeleCode to apply (existing paired session files for the other backend are preserved).`);
+    return;
+  }
+  if (command === "voice") {
+    const target = positionals[1];
+    if (!target) {
+      const current = normalizeChatGptLiveVoice(config.voiceCalls?.voice) ?? DEFAULT_CHATGPT_LIVE_VOICE;
+      console.log(JSON.stringify({ voice: current, available: [...CHATGPT_LIVE_VOICES] }, null, 2));
+      return;
+    }
+    const chosen = normalizeChatGptLiveVoice(target);
+    if (!chosen) throw new Error(`Unknown voice "${target}". Available: ${CHATGPT_LIVE_VOICES.join(", ")}.`);
+    // Update live service if running (zero restart needed), and always persist to config.json.
+    try {
+      const live = await localJsonRequest(`http://127.0.0.1:${config.port}/voice`, "POST",
+        { Authorization: `Bearer ${config.controlToken}`, "Content-Type": "application/json" }, { voice: chosen });
+      if (live.status >= 200 && live.status < 300) {
+        console.log(JSON.stringify(live.data, null, 2));
+        return;
+      }
+    } catch {
+      // Service may be stopped; fall back to direct config.json update below.
+    }
+    const next = validateWhatsAppConfig({ ...config, voiceCalls: { ...(config.voiceCalls ?? {}), voice: chosen } });
+    writeFileSync(path.join(directory, "config.json"), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+    console.log(JSON.stringify({ voice: chosen, available: [...CHATGPT_LIVE_VOICES], restartRequired: false }, null, 2));
+    return;
+  }
   const gowa = new GowaClient(config);
   if (command === "configure-gowa") {
     const runtime = path.join(directory, "gowa");
@@ -59,6 +102,17 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "pair-code" || command === "pair-qr") {
+    if (effectiveWhatsAppBackend(config) === "baileys") {
+      const route = command === "pair-code" ? "/pair-code" : "/pair-qr";
+      const method = command === "pair-code" ? "POST" : "GET";
+      const response = await localJsonRequest(`http://127.0.0.1:${config.port}${route}`, method,
+        { Authorization: `Bearer ${config.controlToken}`, "Content-Type": "application/json" });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.data as { error?: string }).error ?? `WhatsApp pairing failed (${response.status}).`);
+      }
+      console.log(JSON.stringify(response.data, null, 2));
+      return;
+    }
     const devices = await gowa.request<Array<{ id: string; jid?: string; phone_number?: string }> | null>("/devices");
     const existing = (devices ?? []).find((d) => d.id === config.deviceId);
     if (existing?.jid || existing?.phone_number) throw new Error("This slot is already paired. Check status before considering a re-pair.");
@@ -72,6 +126,18 @@ async function main(): Promise<void> {
   }
   let route: string; let method = "GET"; let body: unknown;
   if (command === "status") route = "/status";
+  else if (command === "call") {
+    route = "/call";
+    method = "POST";
+    const opening = values["message-file"]
+      ? readFileSync(values["message-file"], "utf8").trim()
+      : values.message?.trim();
+    body = {
+      ...(values.to ? { to: values.to } : {}),
+      ...(opening ? { message: opening } : {}),
+      ...(values.voice ? { voice: values.voice } : {}),
+    };
+  }
   else if (command === "chats") route = `/chats?search=${encodeURIComponent(values.search ?? "")}&offset=${values.offset ?? "0"}`;
   else if (command === "messages") {
     if (!values.chat) throw new Error("--chat is required.");

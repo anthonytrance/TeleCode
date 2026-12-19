@@ -14,13 +14,52 @@ export interface WhatsAppGuest {
   agents: string[];
   /** Working folder for the guest's agent. Defaults to a private per-guest folder. */
   workspace?: string;
+  /** Allow incoming 1:1 WhatsApp voice calls bridged to this guest's allowed agent(s). Defaults to true. */
+  voiceCalls?: boolean;
 }
 
 export const GUEST_AGENT = /^(?:codex|claude|hermes(?::[a-z0-9][a-z0-9_-]{0,63})?)$/;
 
+export type WhatsAppBackend = "baileys" | "gowa";
+
+export const CHATGPT_LIVE_VOICES = [
+  "sol",
+  "arbor",
+  "breeze",
+  "cove",
+  "ember",
+  "juniper",
+  "maple",
+  "spruce",
+  "vale",
+] as const;
+
+export const DEFAULT_CHATGPT_LIVE_VOICE: ChatGptLiveVoice = "sol";
+
+export type ChatGptLiveVoice = (typeof CHATGPT_LIVE_VOICES)[number];
+
+export function normalizeChatGptLiveVoice(value?: string | null): ChatGptLiveVoice | undefined {
+  const clean = value?.trim().toLowerCase();
+  if (!clean) return undefined;
+  return (CHATGPT_LIVE_VOICES as readonly string[]).includes(clean) ? (clean as ChatGptLiveVoice) : undefined;
+}
+
+export interface WhatsAppVoiceCallConfig {
+  /** Timing, lengths and tool names per call, never what was said. On unless set to false. */
+  diagnostics?: boolean;
+  /** Enable incoming owner 1:1 WhatsApp voice calls bridged to GPT-Live (Baileys backend only). Default true. */
+  enabled?: boolean;
+  /** Optional GPT-Live voice name (e.g. cedar, marin, ash, ballad, coral, sage, shimmer, verse). */
+  voice?: string;
+  /** Optional extra voice instructions appended to the default TeleCode voice persona. */
+  instructions?: string;
+}
+
 export interface WhatsAppConfig {
   version: 1;
   enabled: boolean;
+  /** Transport backend: "baileys" (default, single linked device with baileys-voip calls) or "gowa" (legacy whatsmeow). */
+  backend?: WhatsAppBackend;
   number: string;
   owners: string[];
   deviceId: string;
@@ -33,8 +72,13 @@ export interface WhatsAppConfig {
   reactionsEnabled?: boolean;
   /** WhatsApp "typing..." while an agent works. On unless explicitly false. */
   typingEnabled?: boolean;
+  voiceCalls?: WhatsAppVoiceCallConfig;
   hermes?: { url: string; apiKey: string };
   guests?: WhatsAppGuest[];
+}
+
+export function effectiveWhatsAppBackend(config: Pick<WhatsAppConfig, "backend">): WhatsAppBackend {
+  return config.backend === "gowa" ? "gowa" : "baileys";
 }
 
 export function phoneNumber(value: string): string {
@@ -71,6 +115,14 @@ export function validateWhatsAppConfig(value: WhatsAppConfig): WhatsAppConfig {
     if (typeof secret !== "string" || !/^[a-f0-9]{64}$/.test(secret)) throw new Error("Invalid WhatsApp local secret.");
   }
   if (!["codex", "claude"].includes(value.provider)) throw new Error("Invalid WhatsApp provider.");
+  if (value.backend !== undefined && value.backend !== "baileys" && value.backend !== "gowa") throw new Error("Invalid WhatsApp backend; use baileys or gowa.");
+  if (value.voiceCalls !== undefined) {
+    if (!value.voiceCalls || typeof value.voiceCalls !== "object" || Array.isArray(value.voiceCalls)) throw new Error("Invalid WhatsApp voiceCalls config.");
+    if (value.voiceCalls.diagnostics !== undefined && typeof value.voiceCalls.diagnostics !== "boolean") throw new Error("Invalid voice diagnostics flag.");
+    if (value.voiceCalls.enabled !== undefined && typeof value.voiceCalls.enabled !== "boolean") throw new Error("Invalid WhatsApp voiceCalls.enabled flag.");
+    if (value.voiceCalls.voice !== undefined && (typeof value.voiceCalls.voice !== "string" || value.voiceCalls.voice.length > 40)) throw new Error("Invalid WhatsApp voiceCalls.voice value.");
+    if (value.voiceCalls.instructions !== undefined && (typeof value.voiceCalls.instructions !== "string" || value.voiceCalls.instructions.length > 4000)) throw new Error("Invalid WhatsApp voiceCalls.instructions value.");
+  }
   if (value.typingEnabled !== undefined && typeof value.typingEnabled !== "boolean") throw new Error("Invalid WhatsApp typing setting.");
   if (value.reactionsEnabled !== undefined && typeof value.reactionsEnabled !== "boolean") throw new Error("Invalid WhatsApp reaction setting.");
   const guests: WhatsAppGuest[] = [];
@@ -85,7 +137,14 @@ export function validateWhatsAppConfig(value: WhatsAppConfig): WhatsAppConfig {
       }
       if (guest.name !== undefined && (typeof guest.name !== "string" || guest.name.length > 80)) throw new Error(`Invalid name for guest ${guestNumber}.`);
       if (guest.workspace !== undefined && (typeof guest.workspace !== "string" || !path.isAbsolute(guest.workspace))) throw new Error(`Guest ${guestNumber} workspace must be an absolute folder path.`);
-      guests.push({ number: guestNumber, agents: [...new Set(guest.agents)], ...(guest.name ? { name: guest.name } : {}), ...(guest.workspace ? { workspace: guest.workspace } : {}) });
+      if (guest.voiceCalls !== undefined && typeof guest.voiceCalls !== "boolean") throw new Error(`Invalid voiceCalls flag for guest ${guestNumber}.`);
+      guests.push({
+        number: guestNumber,
+        agents: [...new Set(guest.agents)],
+        ...(guest.name ? { name: guest.name } : {}),
+        ...(guest.workspace ? { workspace: guest.workspace } : {}),
+        ...(guest.voiceCalls !== undefined ? { voiceCalls: guest.voiceCalls } : {}),
+      });
     }
   }
   if (value.hermes) {
@@ -106,7 +165,7 @@ export function initializeWhatsApp(directory: string, number: string, owner: str
   if (existsSync(path.join(directory, "config.json"))) throw new Error("WhatsApp is already configured. Existing credentials were preserved.");
   const password = randomBytes(32).toString("hex");
   const config = validateWhatsAppConfig({
-    version: 1, enabled: true, number, owners: [owner], deviceId: "telecode-test",
+    version: 1, enabled: true, backend: "baileys", number, owners: [owner], deviceId: "telecode-test",
     gowaUrl: `http://127.0.0.1:${gowaPort}`, port,
     gowaAuthorization: `Basic ${Buffer.from(`telecode:${password}`).toString("base64")}`,
     webhookSecret: randomBytes(32).toString("hex"), controlToken: randomBytes(32).toString("hex"), provider: "codex",

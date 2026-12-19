@@ -625,11 +625,11 @@ describe("Claude bot flow", () => {
         expect(output.at(-1)).toBe(`${agent} is not available to you. Available: hermes:social, claude.`);
       }
       await bot.channels.dispatch(bot, port, "/hermes");
-      expect(output.at(-1)).toContain("Now using hermes:social");
+      expect(output.at(-1)).toMatch(/^Hermes social: .+\.\nModel: .+\. Reasoning: .+\.$/);
       await bot.channels.dispatch(bot, port, "/new C:\\");
       expect(output.at(-1)).toContain("is not available to you");
       await bot.channels.dispatch(bot, port, "/new");
-      expect(output.at(-1)).toBe("New hermes:social conversation started.");
+      expect(output.at(-1)).toMatch(/^New Hermes social session ready\.\nModel: .+\. Reasoning: .+\./);
       expect(created.every((entry) => entry.workspace === home && entry.profile === "social")).toBe(true);
       expect(registry.getActiveProvider(lane)).toBe("hermes");
       await bot.channels.dispatch(bot, port, "write a caption");
@@ -637,11 +637,11 @@ describe("Claude bot flow", () => {
       expect(prompts.at(-1)).toMatch(/^social\|write a caption\n\nTeleCode channel context:\nGUEST_RULES/);
       await waitForAgentSessionsIdle(tempDir);
       await bot.channels.dispatch(bot, port, "/claude");
-      expect(output.at(-1)).toContain("Now using claude");
+      expect(output.at(-1)).toMatch(/^Claude: new session\.\nModel: .+\. Reasoning: .+\.$/);
       expect(registry.getActiveProvider(lane)).toBe("claude");
       expect(mockClaude.createSession).toHaveBeenCalledWith(expect.objectContaining({ workspace: home }));
       await bot.channels.dispatch(bot, port, "/hermes social");
-      expect(output.at(-1)).toContain("Now using hermes:social");
+      expect(output.at(-1)).toMatch(/^Hermes social: .+\.\nModel: .+\. Reasoning: .+\.$/);
       expect(registry.getActiveProvider(lane)).toBe("hermes");
       // The owner has sessions of their own; the guest never sees them.
       await bot.handleUpdate(textUpdate(1, "/provider hermes"));
@@ -657,11 +657,11 @@ describe("Claude bot flow", () => {
       // The owner's own lane can still pick any Hermes agent, with the same commands.
       await bot.handleUpdate(textUpdate(2, "/provider hermes:social"));
       expect(registry.getActiveProvider("123")).toBe("hermes");
-      expect(ownerSent.at(-1)).toContain("Hermes social selected");
+      expect(ownerSent.at(-1)).toMatch(/^Hermes social: new session\.\nModel: /);
       await bot.handleUpdate(textUpdate(3, "/hermes team"));
-      expect(ownerSent.at(-1)).toContain("Hermes team selected");
+      expect(ownerSent.at(-1)).toMatch(/^Hermes team: .+\.\nModel: /);
       await bot.handleUpdate(textUpdate(4, "/hermes default"));
-      expect(ownerSent.at(-1)).toMatch(/^Hermes selected/);
+      expect(ownerSent.at(-1)).toMatch(/^Hermes: .+\.\nModel: /);
     } finally { await bot.disposeProviders(); registry.disposeAll(); }
   }, 30_000);
 
@@ -790,7 +790,7 @@ describe("Claude bot flow", () => {
 
     expect(mockClaude.createSession).toHaveBeenCalledTimes(1);
     expect(mockClaude.prompts).toEqual(["hello"]);
-    expect(sent.map((entry) => entry.text)).toContain("Claude Code selected for this Telegram context. The next normal message will start or resume Claude.");
+    expect(sent.map((entry) => entry.text)).toContainEqual(expect.stringMatching(/^Claude: .+\.\nModel: .+\. Reasoning: .+\.$/));
     expect(sent.map((entry) => entry.text)).toContain("mock reply to hello");
   });
 
@@ -886,8 +886,8 @@ describe("Claude bot flow", () => {
     }));
     expect(mockClaude.dispose).toHaveBeenCalledWith("claude-provider-1");
     expect(mockClaude.prompts).toEqual(["original session"]);
-    expect(sent.map((entry) => entry.text)).toContain(
-      "New Claude session on qwen4-max-preview (QwenCloud Token Plan). The next normal message will use it.",
+    expect(sent.map((entry) => entry.text)).toContainEqual(
+      expect.stringContaining("New Claude session ready.\nModel: qwen4-max-preview (QwenCloud Token Plan). Reasoning:"),
     );
   });
 
@@ -1398,8 +1398,8 @@ describe("Claude bot flow", () => {
     expect(mockClaude.createSession).toHaveBeenLastCalledWith(expect.objectContaining({
       metadata: expect.objectContaining({ model: "opus" }),
     }));
-    expect(restarted.sent.map((entry) => entry.text)).toContain(
-      "New Claude session selected with model opus. The next normal message will use it.",
+    expect(restarted.sent.map((entry) => entry.text)).toContainEqual(
+      expect.stringContaining("New Claude session ready.\nModel: opus. Reasoning:"),
     );
   });
 
@@ -1422,8 +1422,8 @@ describe("Claude bot flow", () => {
     expect(mockClaude.createSession).toHaveBeenCalledWith(expect.objectContaining({
       metadata: expect.objectContaining({ model: "opus" }),
     }));
-    expect(sent.map((entry) => entry.text)).toContain(
-      "New Claude session selected with model opus. The next normal message will use it.",
+    expect(sent.map((entry) => entry.text)).toContainEqual(
+      expect.stringContaining("New Claude session ready.\nModel: opus. Reasoning:"),
     );
   });
 
@@ -1462,9 +1462,9 @@ describe("Claude bot flow", () => {
     const completionMessage = sent
       .map((entry) => entry.text ?? "")
       .find((text) => text.includes("New Claude session created from summary."));
-    expect(completionMessage).toContain("Workspace: <code>C:\\workspace</code>");
-    expect(completionMessage).toContain("Model: <code>sonnet</code>");
-    expect(completionMessage).toContain("Backend: <code>sdk</code>");
+    expect(completionMessage).toContain("Model: sonnet. Reasoning:");
+    expect(completionMessage).toContain("Auto-compact: 200,000 tokens.");
+    expect(completionMessage).not.toContain("Backend:");
     expect(completionMessage).toContain("HANDOFF SUMMARY WITH CURRENT STATE");
   });
 
@@ -1497,8 +1497,8 @@ describe("Claude bot flow", () => {
     ]);
 
     await bot.handleUpdate(textUpdate(1, "/new claude opus"));
-    expect(sent.map((entry) => entry.text)).toContain(
-      "New Claude session selected with model opus, currently Opus 5.5 (claude-opus-5-5). The next normal message will use it.",
+    expect(sent.map((entry) => entry.text)).toContainEqual(
+      expect.stringContaining("New Claude session ready.\nModel: opus, currently Opus 5.5 (claude-opus-5-5). Reasoning:"),
     );
 
     await bot.handleUpdate(textUpdate(2, "/status"));
@@ -1551,6 +1551,132 @@ describe("Claude bot flow", () => {
     await bot.handleUpdate(textUpdate(4, "/model 99"));
     expect(sent.at(-1)?.text).toContain("1 to 3");
     expect(mockClaude.prompts).toHaveLength(count);
+  });
+
+  it.each(["messages", "edit", "none"] as const)("keeps coordinated Claude progress on voice only with %s preference", async progressDelivery => {
+    const { bot, sent, registry } = await createTestBot(tempDir, { progressDelivery, toolVerbosity: "all" });
+    await bot.handleUpdate(textUpdate(1, "/claude seed"));
+    await waitForAgentSessionsIdle(tempDir);
+    const original = bot.voiceSessions!.snapshot("123").activeSession!;
+    const updates: string[] = [], results: string[] = [];
+    const unsubscribe = bot.voiceSessions!.subscribe("123", (_, text) => results.push(text), (_, text) => updates.push(text));
+    sent.length = 0;
+    mockClaude.setNextEvents([
+      { type: "assistant_text_delta", text: "FIRST_PROGRESS" },
+      { type: "tool_started", toolName: "private_tool" },
+      { type: "assistant_text_delta", text: "SECOND_PROGRESS" },
+      { type: "assistant_text_delta", text: "FINAL_ONLY" },
+      { type: "assistant_message_complete", text: "FIRST_PROGRESSSECOND_PROGRESSFINAL_ONLY" },
+    ]);
+    const result = await bot.voiceSessions!.sendOrSteerSession("123", { sessionId: original.id, prompt: "Continue the same work" });
+    expect(result.ok, result.message).toBe(true);
+    await waitForAgentSessionsIdle(tempDir);
+    expect(updates).toHaveLength(2);
+    expect(updates[0]).toContain("FIRST_PROGRESS");
+    expect(updates[1]).toContain("SECOND_PROGRESS");
+    expect(results).toHaveLength(1);
+    expect(results[0]).toContain("FINAL_ONLY");
+    expect(results[0]).not.toContain("PROGRESS");
+    expect(sent.filter(m => m.text).map(m => m.text)).toEqual(["FINAL_ONLY"]);
+    expect(registry.getProgressDelivery("123")).toBe(progressDelivery);
+    unsubscribe();
+    const next = await bot.voiceSessions!.sendOrSteerSession("123", { sessionId: original.id, prompt: "Continue again" });
+    expect(next.sessionId).toBe(result.sessionId);
+    await waitForAgentSessionsIdle(tempDir);
+    expect(mockClaude.createSession).toHaveBeenCalledTimes(1);
+    expect(bot.voiceSessions!.snapshot("123").activeSession?.id).toBe(original.id);
+    expect(results).toHaveLength(1);
+    await bot.disposeProviders();
+  });
+
+  it("keeps coordinated Hermes questions and finals in chat and sends commentary to voice", async () => {
+    const runtime = {
+      available: () => true,
+      create: async () => ({ id: "native-hermes", info: {} }),
+      resume: vi.fn(async () => {}),
+      prompt: async (_id: string, _text: string, emit: (text: string, final: boolean, kind?: string) => Promise<void>) => {
+        await emit("HERMES_STATUS", false);
+        await emit("Which option?", false, "question");
+        await emit("HERMES_FINAL", true);
+      },
+      interrupt: vi.fn(async () => {}), dispose: vi.fn(async () => {}),
+    } as unknown as HermesRuntime;
+    const { bot, sent } = await createTestBot(tempDir, {}, runtime);
+    try {
+      await bot.handleUpdate(textUpdate(1, "/provider hermes"));
+      const target = bot.voiceSessions!.snapshot("123").activeSession!;
+      const updates: string[] = [];
+      const unsubscribe = bot.voiceSessions!.subscribe("123", () => {}, (_, text) => updates.push(text));
+      const result = await bot.voiceSessions!.sendOrSteerSession("123", { sessionId: target.id, prompt: "Continue" });
+      expect(result.ok, result.message).toBe(true);
+      await waitForAgentSessionsIdle(tempDir);
+      expect(updates).toHaveLength(1);
+      expect(updates[0]).toContain("HERMES_STATUS");
+      const texts = sent.map(m => m.text).join(" ");
+      expect(texts).toContain("Which option?");
+      expect(texts).toContain("HERMES_FINAL");
+      expect(texts).not.toContain("HERMES_STATUS");
+      unsubscribe();
+    } finally { await bot.disposeProviders(); }
+  });
+
+  it("applies Hermes session overrides and refuses an unconfirmed setting before prompting", async () => {
+    const create = vi.fn(async () => ({ id: "native-hermes", info: { model: "test-model", reasoning_effort_wire: "high" } }));
+    const prompt = vi.fn(async (_id: string, _text: string, emit: (text: string, final: boolean) => Promise<void>) => {
+      await emit("HERMES_FINAL", true);
+    });
+    const runtime = { available: () => true, external: () => undefined, create, prompt,
+      resume: vi.fn(async () => {}), dispose: vi.fn(async () => {}) } as unknown as HermesRuntime;
+    const { bot } = await createTestBot(tempDir, {}, runtime);
+    try {
+      const backend = bot.coordinator!["backend"];
+      const opts = { agent: "hermes", prompt: "Review", model: "test-model" };
+      const rejected = await backend.startSession("123", { ...opts, reasoningEffort: "xhigh" });
+      expect(rejected.ok).toBe(false);
+      expect(prompt).not.toHaveBeenCalled();
+      const job = await backend.startSession("123", { ...opts, reasoningEffort: "high" });
+      expect(job.ok, job.message).toBe(true);
+      expect(create).toHaveBeenLastCalledWith(expect.any(String), "test-model", "high");
+      expect(job.message).toContain("Model: test-model. Reasoning: high. Auto-compact:");
+      await waitForAgentSessionsIdle(tempDir);
+    } finally { await bot.disposeProviders(); }
+  });
+
+  it("uses a one-off Claude model and effort before submitting coordinated work", async () => {
+    const { bot } = await createTestBot(tempDir);
+    try {
+      const backend = bot.coordinator!["backend"];
+      const bad = await backend.startSession("123", { agent: "claude", prompt: "Check", reasoningEffort: "bogus" });
+      expect(bad.ok).toBe(false);
+      expect(mockClaude.createSession).not.toHaveBeenCalled();
+      const result = await backend.startSession("123", { agent: "claude", prompt: "Check", model: "opus", reasoningEffort: "high" });
+      expect(result.ok, result.message).toBe(true);
+      expect(result.message).toContain("Model: opus. Reasoning: high. Auto-compact:");
+      expect(mockClaude.createSession).toHaveBeenCalledWith(expect.objectContaining({
+        metadata: expect.objectContaining({ model: "opus", reasoningEffort: "high" }),
+      }));
+      await waitForAgentSessionsIdle(tempDir);
+    } finally { await bot.disposeProviders(); }
+  });
+
+  it("routes /stop to the coordinated worker while the selected chat is idle", async () => {
+    const { bot } = await createTestBot(tempDir);
+    await bot.handleUpdate(textUpdate(1, "/claude seed"));
+    await waitForAgentSessionsIdle(tempDir);
+    const original = bot.voiceSessions!.snapshot("123").activeSession!;
+    await bot.handleUpdate(textUpdate(2, "/coord on"));
+    mockClaude.blockNextPrompt();
+    try {
+      const result = await bot.voiceSessions!.sendOrSteerSession("123", { sessionId: original.id, prompt: "Continue" });
+      expect(result.ok, result.message).toBe(true);
+      await waitFor(() => mockClaude.prompts.length === 2);
+      await bot.handleUpdate(textUpdate(3, "/stop"));
+      expect(mockClaude.aborts).toEqual([mockClaude.promptSessionIds[1]]);
+    } finally {
+      mockClaude.releaseBlockedPrompt();
+      await waitForAgentSessionsIdle(tempDir);
+      await bot.disposeProviders();
+    }
   });
 
   it("delivers every narration block exactly once when complete arrives promptly", async () => {
@@ -1745,7 +1871,7 @@ describe("Claude bot flow", () => {
     await bot.handleUpdate(textUpdate(2, "/sessions"));
     await bot.handleUpdate(textUpdate(3, "/switch current"));
 
-    const selection = sent.map((entry) => entry.text).find((text) => text?.includes("Selected Claude."));
+    const selection = sent.map((entry) => entry.text).find((text) => text?.includes("Selected Claude:"));
     expect(selection).toBeDefined();
   });
 
@@ -1812,7 +1938,7 @@ describe("Claude bot flow", () => {
     expect(list).toBeDefined();
 
     await bot.handleUpdate(textUpdate(3, "/resume current"));
-    const selection = sent.map((entry) => entry.text).find((text) => text?.includes("Selected Claude."));
+    const selection = sent.map((entry) => entry.text).find((text) => text?.includes("Selected Claude:"));
     expect(selection).toBeDefined();
   });
 
@@ -2712,8 +2838,8 @@ describe("Claude bot flow", () => {
       const { forkSessionId } = await startLongTurnOnFork(bot, sent);
 
       await bot.handleUpdate(textUpdate(5, "/new"));
-      await waitFor(() => sent.some((entry) => entry.text?.includes("New Claude session selected")));
-      const reply = sent.find((entry) => entry.text?.includes("New Claude session selected"))?.text ?? "";
+      await waitFor(() => sent.some((entry) => entry.text?.includes("New Claude session ready")));
+      const reply = sent.find((entry) => entry.text?.includes("New Claude session ready"))?.text ?? "";
       expect(reply).toMatch(/^Background Claude, session \d+ "second conversation" keeps running/u);
 
       await bot.handleUpdate(textUpdate(6, "fresh question"));

@@ -10,7 +10,7 @@ type TokenUsage = {
   total_tokens?: number;
 };
 
-type RateLimitWindow = {
+export type RateLimitWindow = {
   used_percent?: number;
   window_minutes?: number;
   resets_at?: number;
@@ -18,10 +18,14 @@ type RateLimitWindow = {
 
 type CreditsInfo = unknown;
 
-type RateLimitResetCredit = {
+export type RateLimitResetCredit = {
+  id?: string;
+  resetType?: string;
   status?: string;
-  expiresAt?: number;
-  title?: string;
+  grantedAt?: number;
+  expiresAt?: number | null;
+  title?: string | null;
+  description?: string | null;
 };
 
 export type CodexUsageSnapshot = {
@@ -34,6 +38,7 @@ export type CodexUsageSnapshot = {
   secondary?: RateLimitWindow;
   planType?: string;
   credits?: CreditsInfo;
+  ordinaryUsageAllowed?: boolean | null;
   availableResetCredits?: number;
   resetCredits?: RateLimitResetCredit[];
   rateLimitsSource?: "live-app-server" | "cached-session";
@@ -55,6 +60,11 @@ export function mergeLiveAppServerRateLimits(
     : [];
   const availableCount = asNumber(resetCredits?.availableCount)
     ?? credits.filter((credit) => credit.status === "available").length;
+  const ordinaryUsageAllowed = typeof root?.ordinaryUsageAllowed === "boolean"
+    ? root.ordinaryUsageAllowed
+    : root?.ordinaryUsageAllowed === null
+      ? null
+      : undefined;
 
   return {
     sessionFile: snapshot?.sessionFile ?? "app-server",
@@ -66,13 +76,71 @@ export function mergeLiveAppServerRateLimits(
     secondary: normalizeLiveWindow(limits.secondary),
     planType: asString(limits.planType),
     credits: limits.credits,
+    ordinaryUsageAllowed,
     availableResetCredits: availableCount,
     resetCredits: credits.map((credit) => ({
+      id: asString(credit.id),
+      resetType: asString(credit.resetType),
       status: asString(credit.status),
-      expiresAt: asNumber(credit.expiresAt),
-      title: asString(credit.title),
+      grantedAt: asNumber(credit.grantedAt),
+      expiresAt: credit.expiresAt === null ? null : asNumber(credit.expiresAt),
+      title: credit.title === null ? null : asString(credit.title),
+      description: credit.description === null ? null : asString(credit.description),
     })),
     rateLimitsSource: "live-app-server",
+  };
+}
+
+export function getCodexRateLimitWindows(snapshot: CodexUsageSnapshot | null): {
+  fiveHour?: RateLimitWindow;
+  weekly?: RateLimitWindow;
+  other: RateLimitWindow[];
+} {
+  if (!snapshot) {
+    return { other: [] };
+  }
+  const windows = [snapshot.primary, snapshot.secondary]
+    .filter((window): window is RateLimitWindow => Boolean(window));
+  const fiveHour = windows.find((window) => window.window_minutes === 300);
+  const weekly = windows.find((window) => window.window_minutes === 7 * 24 * 60);
+  const other = windows.filter((window) => window !== fiveHour && window !== weekly);
+  return { fiveHour, weekly, other };
+}
+
+export function getAvailableCodexResetCredits(snapshot: CodexUsageSnapshot | null): {
+  availableCount: number;
+  credits: RateLimitResetCredit[];
+  nextCredit?: RateLimitResetCredit;
+  earliestExpiry?: number;
+} {
+  if (!snapshot) {
+    return { availableCount: 0, credits: [] };
+  }
+  const availableCredits = (snapshot.resetCredits ?? [])
+    .filter((credit) => credit.status === "available")
+    .slice()
+    .sort((a, b) => {
+      const aExp = typeof a.expiresAt === "number" ? a.expiresAt : Number.POSITIVE_INFINITY;
+      const bExp = typeof b.expiresAt === "number" ? b.expiresAt : Number.POSITIVE_INFINITY;
+      if (aExp !== bExp) {
+        return aExp - bExp;
+      }
+      const aGrant = typeof a.grantedAt === "number" ? a.grantedAt : Number.POSITIVE_INFINITY;
+      const bGrant = typeof b.grantedAt === "number" ? b.grantedAt : Number.POSITIVE_INFINITY;
+      return aGrant - bGrant;
+    });
+  const availableCount = typeof snapshot.availableResetCredits === "number"
+    ? Math.max(0, snapshot.availableResetCredits)
+    : availableCredits.length;
+  const nextCredit = availableCredits[0];
+  const earliestExpiry = availableCredits
+    .map((credit) => credit.expiresAt)
+    .find((expiresAt): expiresAt is number => typeof expiresAt === "number");
+  return {
+    availableCount,
+    credits: availableCredits,
+    nextCredit,
+    earliestExpiry,
   };
 }
 
@@ -98,10 +166,7 @@ export function renderUsagePlain(snapshot: CodexUsageSnapshot | null): string {
   }
 
   const lines = ["Codex usage:"];
-  const windows = [snapshot.primary, snapshot.secondary]
-    .filter((window): window is RateLimitWindow => Boolean(window));
-  const fiveHour = windows.find((window) => window.window_minutes === 300);
-  const weekly = windows.find((window) => window.window_minutes === 7 * 24 * 60);
+  const { fiveHour, weekly, other } = getCodexRateLimitWindows(snapshot);
   if (fiveHour) {
     lines.push(formatLimitLine("5-hour limit", fiveHour));
   } else {
@@ -110,10 +175,8 @@ export function renderUsagePlain(snapshot: CodexUsageSnapshot | null): string {
   lines.push(weekly
     ? formatLimitLine("Weekly limit", weekly)
     : "Weekly limit: not reported");
-  for (const window of windows) {
-    if (window !== fiveHour && window !== weekly) {
-      lines.push(formatLimitLine(formatWindowLabel(window.window_minutes), window));
-    }
+  for (const window of other) {
+    lines.push(formatLimitLine(formatWindowLabel(window.window_minutes), window));
   }
 
   if (snapshot.planType) {
@@ -123,6 +186,16 @@ export function renderUsagePlain(snapshot: CodexUsageSnapshot | null): string {
   lines.push(`Purchased credits: ${formatCredits(snapshot.credits)}`);
   if (typeof snapshot.availableResetCredits === "number") {
     lines.push(`Full limit resets available: ${snapshot.availableResetCredits}`);
+    if (snapshot.availableResetCredits > 0) {
+      const resetSummary = getAvailableCodexResetCredits(snapshot);
+      if (resetSummary.earliestExpiry !== undefined) {
+        const titlePrefix = resetSummary.nextCredit?.title?.trim()
+          ? `${resetSummary.nextCredit.title.trim()}, `
+          : "";
+        lines.push(`Next limit reset: ${titlePrefix}expires ${formatEpochSeconds(resetSummary.earliestExpiry)}`);
+      }
+      lines.push("Use /limit_reset codex to check or redeem a reset.");
+    }
   }
   if (snapshot.rateLimitsSource === "live-app-server") {
     lines.push("Source: a fresh OpenAI account/rateLimits/read request.");

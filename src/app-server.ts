@@ -613,6 +613,28 @@ export async function probeCodexAppServer(
   }
 }
 
+export type CodexRateLimitResetOutcome =
+  | "reset"
+  | "nothingToReset"
+  | "noCredit"
+  | "alreadyRedeemed";
+
+export interface ConsumeCodexRateLimitResetCreditParams {
+  idempotencyKey: string;
+  creditId?: string | null;
+}
+
+export interface ConsumeCodexRateLimitResetCreditResponse {
+  outcome: CodexRateLimitResetOutcome;
+}
+
+const CODEX_RATE_LIMIT_RESET_OUTCOMES = new Set<CodexRateLimitResetOutcome>([
+  "reset",
+  "nothingToReset",
+  "noCredit",
+  "alreadyRedeemed",
+]);
+
 export async function readCodexAppServerRateLimits(
   config: TeleCodeConfig,
   options: AppServerClientOptions = {},
@@ -629,6 +651,46 @@ export async function readCodexAppServerRateLimits(
     await client.initialize(DEFAULT_APP_SERVER_NOTIFICATION_OPTOUTS);
     client.notifyInitialized();
     return await client.request("account/rateLimits/read", {});
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+export async function consumeCodexAppServerRateLimitResetCredit(
+  config: TeleCodeConfig,
+  params: ConsumeCodexRateLimitResetCreditParams,
+  options: AppServerClientOptions = {},
+): Promise<ConsumeCodexRateLimitResetCreditResponse> {
+  const idempotencyKey = params.idempotencyKey.trim();
+  if (!idempotencyKey) {
+    throw new Error("Codex limit reset requires a non-empty idempotencyKey.");
+  }
+
+  const client = new CodexAppServerClient({
+    codexPath: config.codexAppServerPath,
+    env: buildAppServerEnv(config.codexApiKey),
+    cwd: config.workspace,
+    ...options,
+  });
+
+  try {
+    await client.start();
+    await client.initialize(DEFAULT_APP_SERVER_NOTIFICATION_OPTOUTS);
+    client.notifyInitialized();
+    const requestParams: Record<string, JsonValue> = {
+      idempotencyKey,
+    };
+    if (typeof params.creditId === "string" && params.creditId.trim()) {
+      requestParams.creditId = params.creditId.trim();
+    }
+    const raw = await client.request<unknown>("account/rateLimitResetCredit/consume", requestParams);
+    const outcome = raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as { outcome?: unknown }).outcome
+      : undefined;
+    if (typeof outcome !== "string" || !CODEX_RATE_LIMIT_RESET_OUTCOMES.has(outcome as CodexRateLimitResetOutcome)) {
+      throw new Error(`Unexpected Codex limit reset outcome: ${typeof outcome === "string" ? outcome : "missing"}`);
+    }
+    return { outcome: outcome as CodexRateLimitResetOutcome };
   } finally {
     await client.close().catch(() => undefined);
   }

@@ -89,6 +89,9 @@ const CLAUDE_COMMAND_SPECS = [
   spec("debug", "surface", "Show local Claude provider diagnostics."),
   spec("heapdump", "surface", "Report that heapdump is not available over Telegram."),
   spec("usage", "surface", "Show Claude usage known to TeleCode."),
+  spec("limit-reset", "emulate", "Check or redeem an available Claude or Codex limit reset through TeleCode.", {
+    aliases: ["limitreset", "reset-limit", "resetlimit"],
+  }),
 
   spec("color", "na", "Terminal color settings do not apply over Telegram."),
   spec("vim", "na", "Terminal editor mode does not apply over Telegram."),

@@ -10,6 +10,7 @@ import {
   CodexAppServerClient,
   DEFAULT_APP_SERVER_NOTIFICATION_OPTOUTS,
   probeCodexAppServer,
+  consumeCodexAppServerRateLimitResetCredit,
   readCodexAppServerRateLimits,
   readCodexAppServerModels,
   resolveCodexBinaryPath,
@@ -353,6 +354,93 @@ describe("readCodexAppServerRateLimits", () => {
       rateLimits: { planType: "plus", primary: { usedPercent: 62 } },
     });
     expect(requests.some((request) => request.method === "account/rateLimits/read")).toBe(true);
+  });
+});
+
+describe("consumeCodexAppServerRateLimitResetCredit", () => {
+  it("redeems a specific credit idempotently and omits creditId when not provided", async () => {
+    const requests: any[] = [];
+    const outcomes = ["reset", "nothingToReset", "noCredit", "alreadyRedeemed"] as const;
+    let index = 0;
+
+    const spawnProcess: SpawnAppServerProcess = () =>
+      new FakeAppServerProcess((message, process) => {
+        requests.push(message);
+        if (message.method === "initialize") {
+          process.send({
+            id: message.id,
+            result: {
+              userAgent: "codex-test",
+              codexHome: "/home/test/.codex",
+              platformFamily: "windows",
+              platformOs: "windows",
+            },
+          });
+        } else if (message.method === "account/rateLimitResetCredit/consume") {
+          process.send({
+            id: message.id,
+            result: { outcome: outcomes[index++] },
+          });
+        }
+      });
+
+    await expect(consumeCodexAppServerRateLimitResetCredit(
+      createConfig(),
+      { idempotencyKey: "idem-1", creditId: "credit-abc" },
+      { codexPath: "fake-codex", spawnProcess, requestTimeoutMs: 1000 },
+    )).resolves.toEqual({ outcome: "reset" });
+
+    await expect(consumeCodexAppServerRateLimitResetCredit(
+      createConfig(),
+      { idempotencyKey: "idem-2" },
+      { codexPath: "fake-codex", spawnProcess, requestTimeoutMs: 1000 },
+    )).resolves.toEqual({ outcome: "nothingToReset" });
+
+    await expect(consumeCodexAppServerRateLimitResetCredit(
+      createConfig(),
+      { idempotencyKey: "idem-3", creditId: null },
+      { codexPath: "fake-codex", spawnProcess, requestTimeoutMs: 1000 },
+    )).resolves.toEqual({ outcome: "noCredit" });
+
+    await expect(consumeCodexAppServerRateLimitResetCredit(
+      createConfig(),
+      { idempotencyKey: "idem-4", creditId: "credit-abc" },
+      { codexPath: "fake-codex", spawnProcess, requestTimeoutMs: 1000 },
+    )).resolves.toEqual({ outcome: "alreadyRedeemed" });
+
+    const consumeRequests = requests.filter((r) => r.method === "account/rateLimitResetCredit/consume");
+    expect(consumeRequests).toHaveLength(4);
+    expect(consumeRequests[0].params).toEqual({ idempotencyKey: "idem-1", creditId: "credit-abc" });
+    expect(consumeRequests[1].params).toEqual({ idempotencyKey: "idem-2" });
+    expect(consumeRequests[2].params).toEqual({ idempotencyKey: "idem-3" });
+  });
+
+  it("rejects unexpected outcomes from app-server", async () => {
+    const spawnProcess: SpawnAppServerProcess = () =>
+      new FakeAppServerProcess((message, process) => {
+        if (message.method === "initialize") {
+          process.send({
+            id: message.id,
+            result: {
+              userAgent: "codex-test",
+              codexHome: "/home/test/.codex",
+              platformFamily: "windows",
+              platformOs: "windows",
+            },
+          });
+        } else if (message.method === "account/rateLimitResetCredit/consume") {
+          process.send({
+            id: message.id,
+            result: { outcome: "mystery" },
+          });
+        }
+      });
+
+    await expect(consumeCodexAppServerRateLimitResetCredit(
+      createConfig(),
+      { idempotencyKey: "idem-bad" },
+      { codexPath: "fake-codex", spawnProcess, requestTimeoutMs: 1000 },
+    )).rejects.toThrow(/Unexpected Codex limit reset outcome/);
   });
 });
 
