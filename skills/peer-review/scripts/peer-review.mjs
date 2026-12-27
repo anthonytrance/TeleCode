@@ -97,14 +97,60 @@ export function validateRequest(raw) {
   return { ...raw, model: raw.model.trim(), cwd, timeoutMs, ...(files ? { files } : {}) };
 }
 
+const claudeDefaultModelKeys = ["ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"];
+
+export function mergeClaudeConfiguredModels(models, env = {}) {
+  const out = [...models];
+  const hasModel = (id) => {
+    const lower = id.toLowerCase();
+    return out.some((entry) => entry.model?.toLowerCase() === lower || entry.resolvedModel?.toLowerCase() === lower);
+  };
+  for (const key of claudeDefaultModelKeys) {
+    const value = env[key];
+    if (typeof value !== "string" || !/^claude-[a-z0-9._-]+$/i.test(value.trim())) continue;
+    const configured = value.trim();
+    if (hasModel(configured)) continue;
+    const family = key.replace(/^ANTHROPIC_DEFAULT_/, "").replace(/_MODEL$/, "").toLowerCase();
+    const entry = {
+      model: configured,
+      name: configured,
+      resolvedModel: configured,
+      description: `Configured via ${key} in Claude settings`,
+      supportsEffort: null,
+      efforts: null,
+    };
+    const familyIdx = out.findIndex((item) => item.model?.toLowerCase().includes(family) || item.resolvedModel?.toLowerCase().includes(family));
+    if (familyIdx >= 0) out.splice(familyIdx, 0, entry);
+    else out.splice(out[0]?.model === "default" ? 1 : 0, 0, entry);
+  }
+  return out;
+}
+
+export function claudeSettingsModelDefaults(configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude")) {
+  if (!configDir) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(configDir, "settings.json"), "utf8"));
+    const settingsEnv = parsed?.env;
+    if (!settingsEnv || typeof settingsEnv !== "object") return {};
+    const out = {};
+    for (const key of claudeDefaultModelKeys) {
+      const value = settingsEnv[key];
+      if (typeof value === "string" && /^claude-[a-z0-9._-]+$/i.test(value.trim())) out[key] = value.trim();
+    }
+    return out;
+  } catch { return {}; }
+}
+
 export function reviewerEnv(source = process.env) {
   const env = {};
   for (const [key, value] of Object.entries(source)) {
     const upper = key.toUpperCase();
     if (["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_GIT_BASH_PATH"].includes(upper) && value !== undefined) { env[key] = value; continue; }
-    if (value === undefined || upper.includes("TELEGRAM") || /^(TELECODE|TELECODEX|CLAUDE_CODE_|CLAUDE_AGENT_|CODEX_INTERNAL_|CODEX_THREAD_|CODEX_SANDBOX|CODEX_MODEL|CODEX_REASONING|NODE_OPTIONS|RIPGREP_CONFIG_PATH)/.test(upper) || ["CLAUDECODE", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"].includes(upper)) continue;
+    if (value === undefined || upper.includes("TELEGRAM") || /^(TELECODE|TELECODEX|CLAUDE_CODE_|CLAUDE_AGENT_|CODEX_INTERNAL_|CODEX_THREAD_|CODEX_SANDBOX|CODEX_MODEL|CODEX_REASONING|NODE_OPTIONS|RIPGREP_CONFIG_PATH)/.test(upper) || ["CLAUDECODE", "ANTHROPIC_MODEL", ...claudeDefaultModelKeys].includes(upper)) continue;
     env[key] = value;
   }
+  const claudeDir = source.CLAUDE_CONFIG_DIR || (source === process.env ? path.join(os.homedir(), ".claude") : "");
+  Object.assign(env, claudeSettingsModelDefaults(claudeDir));
   env.DISABLE_AUTOUPDATER = "1";
   env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
   env.CLAUDE_CODE_DISABLE_AGENT_VIEW = "1";
@@ -305,18 +351,21 @@ async function runClaudeModelProbe(request) {
   let releasePrompt;
   const held = new Promise((resolve) => { releasePrompt = resolve; });
   async function* idlePrompt() { await held; }
+  const env = reviewerEnv();
   const stream = query({ prompt: idlePrompt(), options: {
-    ...claudeOptions(request, reviewerEnv()), persistSession: false,
+    ...claudeOptions(request, env), persistSession: false,
   } });
   try {
     const models = await stream.supportedModels();
     if (!Array.isArray(models) || !models.length || models.some((model) => !model.value)) throw new Error("Claude returned an invalid or empty model catalogue.");
-    return { ok: true, fetchedAt: new Date().toISOString(), models: models.map((model) => ({
+    const listed = models.map((model) => ({
       model: model.value, name: model.displayName ?? model.value,
       resolvedModel: model.resolvedModel ?? null,
+      description: model.description ?? null,
       supportsEffort: model.supportsEffort ?? null,
       efforts: model.supportedEffortLevels ?? (model.supportsEffort === false ? [] : null),
-    })) };
+    }));
+    return { ok: true, fetchedAt: new Date().toISOString(), models: mergeClaudeConfiguredModels(listed, env) };
   } finally { stream.close(); releasePrompt(); }
 }
 

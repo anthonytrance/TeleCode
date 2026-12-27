@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { codexArgs, filesNote, listModels, reviewerEnv, runPeerReview, validateRequest } from "../skills/peer-review/scripts/peer-review.mjs";
+import { codexArgs, filesNote, listModels, mergeClaudeConfiguredModels, reviewerEnv, runPeerReview, validateRequest } from "../skills/peer-review/scripts/peer-review.mjs";
 
 const helper = fileURLToPath(new URL("../skills/peer-review/scripts/peer-review.mjs", import.meta.url));
 let workspace: string;
@@ -118,12 +118,24 @@ it("requires an explicit human request for Antigravity, then uses the normal bou
 });
 
 it("keeps authentication while removing competing bridge and inherited effort settings", () => {
-  const env = reviewerEnv({ PATH: "path", ANTHROPIC_API_KEY: "auth", CODEX_HOME: "codex-auth", CLAUDE_CODE_OAUTH_TOKEN: "oauth-auth", CLAUDE_CODE_USE_VERTEX: "1", CLAUDE_CODE_GIT_BASH_PATH: "bash-path", CLAUDECODE: "1", CLAUDE_CODE_EFFORT_LEVEL: "max", CLAUDE_CODE_SESSION_ID: "busy", ANTHROPIC_MODEL: "old", TELEGRAM_BOT_TOKEN: "bot", telegram_other_token: "other", TELECODE_MODEL: "old", NODE_OPTIONS: "--require dangerous" });
+  const claudeDir = path.join(workspace, "claude-settings-home");
+  mkdirSync(claudeDir, { recursive: true });
+  writeFileSync(path.join(claudeDir, "settings.json"), JSON.stringify({
+    env: {
+      ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6",
+      ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6",
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: "third-party/not-claude",
+    },
+  }));
+  const env = reviewerEnv({ PATH: "path", ANTHROPIC_API_KEY: "auth", CODEX_HOME: "codex-auth", CLAUDE_CONFIG_DIR: claudeDir, CLAUDE_CODE_OAUTH_TOKEN: "oauth-auth", CLAUDE_CODE_USE_VERTEX: "1", CLAUDE_CODE_GIT_BASH_PATH: "bash-path", CLAUDECODE: "1", CLAUDE_CODE_EFFORT_LEVEL: "max", CLAUDE_CODE_SESSION_ID: "busy", ANTHROPIC_MODEL: "old", ANTHROPIC_DEFAULT_OPUS_MODEL: "vendor/hijack", TELEGRAM_BOT_TOKEN: "bot", telegram_other_token: "other", TELECODE_MODEL: "old", NODE_OPTIONS: "--require dangerous" });
   expect(env.ANTHROPIC_API_KEY).toBe("auth");
   expect(env.CODEX_HOME).toBe("codex-auth");
   expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe("oauth-auth");
   expect(env.CLAUDE_CODE_USE_VERTEX).toBe("1");
   expect(env.CLAUDE_CODE_GIT_BASH_PATH).toBe("bash-path");
+  expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-6");
+  expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("claude-sonnet-5-6");
+  expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBeUndefined();
   expect(env.CLAUDE_CODE_EFFORT_LEVEL).toBeUndefined();
   expect(env.CLAUDECODE).toBeUndefined();
   expect(env.ANTHROPIC_MODEL).toBeUndefined();
@@ -131,6 +143,23 @@ it("keeps authentication while removing competing bridge and inherited effort se
   expect(env.telegram_other_token).toBeUndefined();
   expect(env.TELECODE_MODEL).toBeUndefined();
   expect(env.NODE_OPTIONS).toBeUndefined();
+});
+
+it("surfaces configured Claude settings default models omitted by supportedModels", () => {
+  const merged = mergeClaudeConfiguredModels([
+    { model: "default", name: "Default", resolvedModel: "claude-opus-5-6", description: null, supportsEffort: true, efforts: ["low", "high"] },
+    { model: "claude-opus-5-5", name: "Opus 5.5", resolvedModel: "claude-opus-5-5", description: null, supportsEffort: true, efforts: ["low", "high"] },
+    { model: "claude-sonnet-5-5", name: "Sonnet 5.5", resolvedModel: "claude-sonnet-5-5", description: null, supportsEffort: true, efforts: ["low", "high"] },
+  ], {
+    ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6",
+    ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6",
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: "third-party/not-claude",
+  });
+  expect(merged.map((m) => m.model)).toEqual(["default", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5"]);
+  const sonnet56 = merged.find((m) => m.model === "claude-sonnet-5-6");
+  expect(sonnet56?.resolvedModel).toBe("claude-sonnet-5-6");
+  expect(sonnet56?.supportsEffort).toBeNull();
+  expect(sonnet56?.efforts).toBeNull();
 });
 
 it("round-trips literal prompt text and explicitly resumes only its own reviewer", async () => {

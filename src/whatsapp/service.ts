@@ -391,6 +391,12 @@ export class WhatsAppService {
       if (!verifySignature(bytes, typeof signature === "string" ? signature : undefined, this.config.webhookSecret)) {
         this.json(res, 401, { error: "Invalid signature." }); return;
       }
+      // Under Baileys, messages arrive on the socket. A leftover GOWA process posting webhooks
+      // would race the socket: its copy wins the dedupe before Baileys has stored the raw
+      // message, so media downloads fail with "not found in local Baileys store".
+      if (this.gowa.connectionInfo?.().backend === "baileys") {
+        this.json(res, 410, { error: "GOWA webhooks are disabled while the Baileys backend is active." }); return;
+      }
       const accepted = this.accept(JSON.parse(bytes.toString("utf8")));
       this.json(res, 202, { accepted }); return;
     }
