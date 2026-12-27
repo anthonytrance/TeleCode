@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "vitest";
 import type { WAMessage } from "baileys";
 import { effectiveWhatsAppBackend, validateWhatsAppConfig, type WhatsAppConfig } from "../src/whatsapp/config.js";
-import { BaileysHistoryStore, normalizeBaileysMessage, useNodeSqliteAuthState } from "../src/whatsapp/baileys.js";
+import { BaileysClient, BaileysHistoryStore, normalizeBaileysMessage, useNodeSqliteAuthState } from "../src/whatsapp/baileys.js";
 import {
   authorizeIncomingVoiceCall,
   buildRtpPacket,
@@ -85,8 +85,8 @@ test("useNodeSqliteAuthState persists creds, binary keys, listIds, and deletions
 
 test("BaileysHistoryStore indexes chats, messages, LIDs, and search", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "tc-baileys-hist-"));
+  const store = new BaileysHistoryStore(path.join(dir, "history.db"));
   try {
-    const store = new BaileysHistoryStore(path.join(dir, "history.db"));
     store.recordLid("123456@lid", "32400000002@s.whatsapp.net");
     assert.equal(store.resolvePn("123456@lid"), "32400000002@s.whatsapp.net");
 
@@ -106,9 +106,108 @@ test("BaileysHistoryStore indexes chats, messages, LIDs, and search", () => {
     assert.equal(msgs.data.length, 1);
     assert.equal(msgs.data[0].id, "MSG1");
     assert.equal(store.getRawMessage("32400000002@s.whatsapp.net", "MSG1")?.key?.id, "MSG1");
-    store.close();
+    assert.equal(store.getChatName("32400000002@s.whatsapp.net"), "Anthony");
+    store.updateMessageBody("32400000002@s.whatsapp.net", "MSG1", "hello edited");
+    const edited = store.listMessages("32400000002@s.whatsapp.net", "edited") as { data: Array<{ content: string }> };
+    assert.equal(edited.data[0].content, "hello edited");
+    const last = store.lastMessagesForChat("32400000002@s.whatsapp.net");
+    assert.equal(last.length, 1);
+    assert.equal(last[0].key.id, "MSG1");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    store.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("BaileysClient forwards block, edit, delete, star, chatAction, lookup, and quoted send to socket", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tc-baileys-client-"));
+  const cfg = sampleConfig();
+  const client = new BaileysClient(cfg, { directory: dir });
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const target = "32499999999@s.whatsapp.net";
+  const ts = Math.floor(Date.now() / 1000);
+  const storedMsg = {
+    key: { id: "ORIG-1", remoteJid: target, fromMe: false },
+    pushName: "Contact",
+    messageTimestamp: ts,
+    message: { conversation: "hello there" },
+  } as unknown as WAMessage;
+  (client as unknown as { history: BaileysHistoryStore }).history.upsertMessage(storedMsg, target);
+
+  const mockSock = {
+    user: { id: `${cfg.number}:1@s.whatsapp.net` },
+    sendMessage: async (jid: string, content: Record<string, unknown>, opts?: Record<string, unknown>) => {
+      calls.push({ method: "sendMessage", args: [jid, content, opts] });
+      const id = (opts?.messageId as string | undefined) ?? "SENT-1";
+      return { key: { id, remoteJid: jid, fromMe: true }, messageTimestamp: ts, message: { conversation: String(content.text ?? "") } };
+    },
+    updateBlockStatus: async (jid: string, action: string) => { calls.push({ method: "updateBlockStatus", args: [jid, action] }); },
+    fetchBlocklist: async () => [target, undefined],
+    star: async (jid: string, messages: unknown[], star: boolean) => { calls.push({ method: "star", args: [jid, messages, star] }); },
+    chatModify: async (mod: unknown, jid: string) => { calls.push({ method: "chatModify", args: [mod, jid] }); },
+    readMessages: async (keys: unknown[]) => { calls.push({ method: "readMessages", args: [keys] }); },
+    onWhatsApp: async (jid: string) => [{ jid, exists: true }],
+    profilePictureUrl: async () => "https://example.com/pic.jpg",
+    fetchStatus: async () => [{ status: { status: "Busy", setAt: new Date(0) } }],
+    fetchDisappearingDuration: async () => [{ disappearing_mode: { duration: 86400 } }],
+    fetchPrivacySettings: async () => ({ last: "contacts", online: "match_last_seen" }),
+    groupFetchAllParticipating: async () => ({
+      "123@g.us": { id: "123@g.us", subject: "Crew", participants: [{ id: target }], desc: "Test group" },
+    }),
+    groupMetadata: async (jid: string) => ({
+      id: jid, subject: "Crew", owner: target, desc: "Test group", participants: [{ id: target, admin: "superadmin" }],
+    }),
+  };
+  (client as unknown as { sock: unknown; connected: boolean }).sock = mockSock;
+  (client as unknown as { connected: boolean }).connected = true;
+
+  try {
+    const sentId = await client.send(target, "Reply body", "3EB0TEST", "ORIG-1");
+    assert.equal(sentId, "3EB0TEST");
+    assert.equal((calls.at(-1)?.args[2] as { quoted?: WAMessage })?.quoted?.key?.id, "ORIG-1");
+
+    await client.edit(target, "3EB0TEST", "Edited reply");
+    const editedList = (await client.messages(target, "Edited reply")) as { data: Array<{ id: string }> };
+    assert.equal(editedList.data[0].id, "3EB0TEST");
+
+    await client.deleteMessage(target, "3EB0TEST", "everyone");
+    assert.ok((calls.at(-1)?.args[1] as { delete?: unknown })?.delete);
+
+    await client.deleteMessage(target, "ORIG-1", "me");
+    assert.ok((calls.at(-1)?.args[0] as { deleteForMe?: unknown })?.deleteForMe);
+
+    await client.starMessage(target, "ORIG-1", true);
+    assert.equal(calls.at(-1)?.method, "star");
+
+    await client.setBlockStatus(target, "block");
+    assert.deepEqual(calls.at(-1)?.args, [target, "block"]);
+    assert.deepEqual(await client.blocklist(), [target]);
+
+    await client.chatAction(target, { kind: "archive" });
+    assert.equal((calls.at(-1)?.args[0] as { archive?: boolean })?.archive, true);
+    await client.chatAction(target, { kind: "mute", muteEndMs: -1 });
+    assert.equal((calls.at(-1)?.args[0] as { mute?: number })?.mute, -1);
+    await client.chatAction(target, { kind: "unmute" });
+    assert.equal((calls.at(-1)?.args[0] as { mute?: null })?.mute, null);
+    await client.chatAction(target, { kind: "pin" });
+    assert.equal((calls.at(-1)?.args[0] as { pin?: boolean })?.pin, true);
+    await client.chatAction(target, { kind: "mark-read", messageId: "ORIG-1" });
+    assert.equal(calls.at(-1)?.method, "readMessages");
+    await client.chatAction(target, { kind: "mark-unread" });
+    assert.equal((calls.at(-1)?.args[0] as { markRead?: boolean })?.markRead, false);
+
+    const contact = await client.contactInfo(target);
+    assert.equal(contact.exists, true);
+    assert.equal(contact.name, "Contact");
+    assert.equal(contact.profilePictureUrl, "https://example.com/pic.jpg");
+    assert.deepEqual(await client.privacySettings(), { last: "contacts", online: "match_last_seen" });
+    const groups = await client.groups() as { data: Array<{ id: string }> };
+    assert.equal(groups.data[0].id, "123@g.us");
+    const group = await client.groupInfo("123@g.us") as { data: { subject: string } };
+    assert.equal(group.data.subject, "Crew");
+  } finally {
+    await client.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

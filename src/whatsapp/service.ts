@@ -7,7 +7,7 @@ import type { WhatsAppAgent } from "./agent.js";
 import { CHATGPT_LIVE_VOICES, DEFAULT_CHATGPT_LIVE_VOICE, effectiveWhatsAppBackend, normalizeChatGptLiveVoice, type WhatsAppConfig } from "./config.js";
 import { AGENT_PREFIX, guestFor, isOwnerChat, isPrincipalChat, isExplicitSendApproval, isSendApproval, parseWebhook, recipientJid, splitWhatsAppText, verifySignature, type WhatsAppMessage } from "./policy.js";
 import { WhatsAppStore } from "./store.js";
-import type { WhatsAppTransport } from "./transport.js";
+import type { WhatsAppChatAction, WhatsAppTransport } from "./transport.js";
 import { transcribeAudio } from "../voice.js";
 import { statSync } from "node:fs";
 import { snapshotAttachment, verifyAttachment, removeSnapshot, attachmentReview, VOICE_TRANSCRIPTION_LIMIT, type WhatsAppAttachment } from "./media.js";
@@ -308,6 +308,7 @@ export class WhatsAppService {
     const send = async () => {
       try {
         const files = (Array.isArray(draft.attachments) ? draft.attachments : []) as WhatsAppAttachment[];
+        const replyTo = typeof draft.reply_to === "string" && draft.reply_to.trim() ? draft.reply_to.trim() : undefined;
         const ids: string[] = [];
         if (files.length) {
           for (let index = 0; index < files.length; index++) {
@@ -315,7 +316,7 @@ export class WhatsAppService {
             const nativeId = "3EB0" + randomBytes(14).toString("hex").toUpperCase();
             if (!this.store.claimSend(partKey, String(draft.chat), JSON.stringify(files[index]), nativeId)) throw new Error("This document has already been submitted; inspect delivery before retrying.");
             try {
-              const messageId = await this.gowa.sendDocument(String(draft.chat), files[index], index === 0 ? String(draft.body) : "", nativeId);
+              const messageId = await this.gowa.sendDocument(String(draft.chat), files[index], index === 0 ? String(draft.body) : "", nativeId, index === 0 ? replyTo : undefined);
               this.store.finishSend(partKey, messageId); ids.push(messageId);
             } catch (error) { this.store.finishSend(partKey); throw error; }
           }
@@ -323,7 +324,7 @@ export class WhatsAppService {
           const nativeId = "3EB0" + randomBytes(14).toString("hex").toUpperCase();
           const partKey = `${key}:text`;
           if (!this.store.claimSend(partKey, String(draft.chat), String(draft.body), nativeId)) throw new Error("This message was already submitted.");
-          try { const id = await this.gowa.send(String(draft.chat), String(draft.body), nativeId); this.store.finishSend(partKey, id); ids.push(id); }
+          try { const id = await this.gowa.send(String(draft.chat), String(draft.body), nativeId, replyTo); this.store.finishSend(partKey, id); ids.push(id); }
           catch (error) { this.store.finishSend(partKey); throw error; }
         }
         const messageId = ids.join(", ");
@@ -478,14 +479,105 @@ export class WhatsAppService {
         const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
         const owner = input.ownerChat === "telegram" ? "telegram" : recipientJid(String(input.ownerChat ?? ""));
         if (owner !== "telegram" && !isOwnerChat(owner, this.config)) throw new Error("Draft owner must be a configured owner conversation.");
+        let replyTo: string | undefined;
+        if (input.replyTo !== undefined && input.replyTo !== null && String(input.replyTo).trim()) {
+          replyTo = String(input.replyTo).trim();
+          if (replyTo.length > 256) throw new Error("replyTo message ID is too long.");
+        }
         const files = await this.snapshotInput(input.files);
-        const draft = this.store.draft(owner, recipientJid(String(input.to ?? "")), String(input.text ?? ""), files);
+        const draft = this.store.draft(owner, recipientJid(String(input.to ?? "")), String(input.text ?? ""), files, replyTo);
         if (owner !== "telegram") {
           const review: WhatsAppMessage = { id: `draft-review-${draft.id}`, chatId: owner, sender: this.config.number + "@s.whatsapp.net", ownerChat: owner, body: "", fromMe: true, timestamp: Date.now() };
-          await this.reply(review, "review", `Draft to ${draft.chat}:\n\n${draft.body}${files.length ? "\n\nDocuments:\n" + attachmentReview(files) : ""}\n\nReply "sure", "yes", "go ahead" or "send it" to approve this draft, or use /send ${draft.id}.`);
+          const replyNote = replyTo ? ` (replying to ${replyTo})` : "";
+          await this.reply(review, "review", `Draft to ${draft.chat}${replyNote}:\n\n${draft.body}${files.length ? "\n\nDocuments:\n" + attachmentReview(files) : ""}\n\nReply "sure", "yes", "go ahead" or "send it" to approve this draft, or use /send ${draft.id}.`);
           this.store.markReviewed(String(draft.id));
         }
         result = { ...this.store.getDraft(String(draft.id)), reviewDelivered: owner !== "telegram" };
+      } else if (req.method === "GET" && url.pathname === "/blocklist") {
+        if (!this.gowa.blocklist) throw new Error("Blocklist inspection requires the Baileys backend.");
+        result = { data: await this.gowa.blocklist() };
+      } else if (req.method === "POST" && url.pathname === "/block") {
+        if (!this.gowa.setBlockStatus) throw new Error("Blocking or unblocking contacts requires the Baileys backend.");
+        const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
+        if (input.approved !== true) throw new Error("Explicit approval is required to block or unblock a contact.");
+        const action = input.action;
+        if (action !== "block" && action !== "unblock") throw new Error("Action must be 'block' or 'unblock'.");
+        const chat = recipientJid(String(input.chat ?? ""));
+        if (chat.endsWith("@g.us")) throw new Error("Cannot block or unblock a group chat; supply a user number or JID.");
+        if (action === "block" && isOwnerChat(chat, this.config)) {
+          throw new Error("Refusing to block a configured owner or the linked account itself.");
+        }
+        await this.gowa.setBlockStatus(chat, action);
+        result = { chat, action, ok: true };
+      } else if (req.method === "POST" && url.pathname === "/edit") {
+        const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
+        if (input.approved !== true) throw new Error("Explicit approval is required to edit a message.");
+        const chat = recipientJid(String(input.chat ?? ""));
+        if (typeof input.messageId !== "string" || !input.messageId.trim() || input.messageId.length > 256) {
+          throw new Error("An exact message ID is required.");
+        }
+        const text = typeof input.text === "string" ? input.text.trim() : "";
+        if (!text || text.length > 3500) throw new Error("Edited message text must be between 1 and 3500 characters.");
+        await this.gowa.edit(chat, input.messageId.trim(), text);
+        result = { chat, messageId: input.messageId.trim(), edited: true };
+      } else if (req.method === "POST" && url.pathname === "/delete") {
+        if (!this.gowa.deleteMessage) throw new Error("Deleting messages requires the Baileys backend.");
+        const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
+        if (input.approved !== true) throw new Error("Explicit approval is required to delete a message.");
+        const chat = recipientJid(String(input.chat ?? ""));
+        if (typeof input.messageId !== "string" || !input.messageId.trim() || input.messageId.length > 256) {
+          throw new Error("An exact message ID is required.");
+        }
+        const scope = input.scope === undefined ? "everyone" : input.scope;
+        if (scope !== "everyone" && scope !== "me") throw new Error("Delete scope must be 'everyone' or 'me'.");
+        await this.gowa.deleteMessage(chat, input.messageId.trim(), scope);
+        result = { chat, messageId: input.messageId.trim(), scope, deleted: true };
+      } else if (req.method === "POST" && url.pathname === "/react") {
+        const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
+        if (input.approved !== true) throw new Error("Explicit approval is required to react to a message.");
+        const chat = recipientJid(String(input.chat ?? ""));
+        if (typeof input.messageId !== "string" || !input.messageId.trim() || input.messageId.length > 256) {
+          throw new Error("An exact message ID is required.");
+        }
+        if (typeof input.emoji !== "string" || input.emoji.length > 32) {
+          throw new Error("Emoji must be a string (empty string removes the reaction).");
+        }
+        await this.gowa.react(chat, input.messageId.trim(), input.emoji);
+        result = { chat, messageId: input.messageId.trim(), emoji: input.emoji, ok: true };
+      } else if (req.method === "POST" && url.pathname === "/star") {
+        if (!this.gowa.starMessage) throw new Error("Starring messages requires the Baileys backend.");
+        const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
+        if (input.approved !== true) throw new Error("Explicit approval is required to star or unstar a message.");
+        const chat = recipientJid(String(input.chat ?? ""));
+        if (typeof input.messageId !== "string" || !input.messageId.trim() || input.messageId.length > 256) {
+          throw new Error("An exact message ID is required.");
+        }
+        if (typeof input.star !== "boolean") throw new Error("Boolean 'star' field is required.");
+        await this.gowa.starMessage(chat, input.messageId.trim(), input.star);
+        result = { chat, messageId: input.messageId.trim(), star: input.star, ok: true };
+      } else if (req.method === "POST" && url.pathname === "/chat-action") {
+        if (!this.gowa.chatAction) throw new Error("Chat actions require the Baileys backend.");
+        const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
+        if (input.approved !== true) throw new Error("Explicit approval is required for chat actions.");
+        const chat = recipientJid(String(input.chat ?? ""));
+        const action = parseChatAction(input);
+        await this.gowa.chatAction(chat, action);
+        result = { chat, action: action.kind, ok: true };
+      } else if (req.method === "GET" && url.pathname === "/contact") {
+        if (!this.gowa.contactInfo) throw new Error("Contact lookup requires the Baileys backend.");
+        const chat = recipientJid(url.searchParams.get("chat") ?? "");
+        result = await this.gowa.contactInfo(chat);
+      } else if (req.method === "GET" && url.pathname === "/privacy") {
+        if (!this.gowa.privacySettings) throw new Error("Privacy settings lookup requires the Baileys backend.");
+        result = { data: await this.gowa.privacySettings() };
+      } else if (req.method === "GET" && url.pathname === "/groups") {
+        if (!this.gowa.groups) throw new Error("Group listing requires the Baileys backend.");
+        result = await this.gowa.groups();
+      } else if (req.method === "GET" && url.pathname === "/group") {
+        if (!this.gowa.groupInfo) throw new Error("Group metadata lookup requires the Baileys backend.");
+        const chat = recipientJid(url.searchParams.get("chat") ?? "");
+        if (!chat.endsWith("@g.us")) throw new Error("Supply a group JID ending in @g.us.");
+        result = await this.gowa.groupInfo(chat);
       } else if (req.method === "POST" && url.pathname === "/deliver") {
         const input = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
         const owner = recipientJid(String(input.ownerChat ?? ""));
@@ -541,6 +633,36 @@ async function readBody(req: IncomingMessage): Promise<Buffer> {
     parts.push(bytes);
   }
   return Buffer.concat(parts);
+}
+
+function parseChatAction(input: Record<string, unknown>): WhatsAppChatAction {
+  const kind = input.kind;
+  switch (kind) {
+    case "archive":
+    case "unarchive":
+    case "unmute":
+    case "pin":
+    case "unpin":
+    case "mark-unread":
+      return { kind };
+    case "mute": {
+      const muteEndMs = input.muteEndMs;
+      if (typeof muteEndMs !== "number" || !Number.isSafeInteger(muteEndMs) || (muteEndMs !== -1 && muteEndMs <= 0)) {
+        throw new Error("muteEndMs must be -1 (indefinite) or a positive Unix timestamp in milliseconds.");
+      }
+      return { kind: "mute", muteEndMs };
+    }
+    case "mark-read": {
+      if (input.messageId !== undefined && input.messageId !== null && String(input.messageId).trim()) {
+        const messageId = String(input.messageId).trim();
+        if (messageId.length > 256) throw new Error("messageId is too long.");
+        return { kind: "mark-read", messageId };
+      }
+      return { kind: "mark-read" };
+    }
+    default:
+      throw new Error("Unsupported chat action. Use archive, unarchive, mute, unmute, pin, unpin, mark-read, or mark-unread.");
+  }
 }
 
 function offset(url: URL): number {

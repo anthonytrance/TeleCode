@@ -179,9 +179,31 @@ Use the CLI rather than GOWA's broad native API:
 node dist/whatsapp-cli.js chats --search NAME --offset 0
 node dist/whatsapp-cli.js messages --chat EXACT_JID --search TEXT --offset 0
 node dist/whatsapp-cli.js download --chat EXACT_JID --message MESSAGE_ID
-node dist/whatsapp-cli.js draft --to INTERNATIONAL_NUMBER_OR_JID --text-file LOCAL_UTF8_FILE
-node dist/whatsapp-cli.js draft --to INTERNATIONAL_NUMBER_OR_JID --file ORIGINAL_FILE --caption TEXT
+node dist/whatsapp-cli.js contact --chat NUMBER_OR_JID
+node dist/whatsapp-cli.js privacy
+node dist/whatsapp-cli.js groups
+node dist/whatsapp-cli.js group --chat GROUP_JID
+node dist/whatsapp-cli.js blocklist
+node dist/whatsapp-cli.js draft --to INTERNATIONAL_NUMBER_OR_JID --text-file LOCAL_UTF8_FILE [--reply-to MESSAGE_ID]
+node dist/whatsapp-cli.js draft --to INTERNATIONAL_NUMBER_OR_JID --file ORIGINAL_FILE --caption TEXT [--reply-to MESSAGE_ID]
 node dist/whatsapp-cli.js deliver --owner-chat OWNER_JID --file ORIGINAL_FILE --requested
+```
+
+Approval-gated message, contact, and chat actions (most require the Baileys backend;
+`edit` and `react` also work on GOWA; blocking a configured owner or the linked
+account itself is always refused):
+
+```text
+node dist/whatsapp-cli.js block --chat NUMBER_OR_JID --approved
+node dist/whatsapp-cli.js unblock --chat NUMBER_OR_JID --approved
+node dist/whatsapp-cli.js edit --chat EXACT_JID --message MESSAGE_ID (--text TEXT | --text-file FILE) --approved
+node dist/whatsapp-cli.js delete --chat EXACT_JID --message MESSAGE_ID [--for everyone|me] --approved
+node dist/whatsapp-cli.js react --chat EXACT_JID --message MESSAGE_ID --emoji EMOJI --approved
+node dist/whatsapp-cli.js star --chat EXACT_JID --message MESSAGE_ID --approved
+node dist/whatsapp-cli.js unstar --chat EXACT_JID --message MESSAGE_ID --approved
+node dist/whatsapp-cli.js archive|unarchive|pin-chat|unpin-chat|unmute|mark-unread --chat EXACT_JID --approved
+node dist/whatsapp-cli.js mute --chat EXACT_JID [--duration forever|8h|1w|SECONDS] --approved
+node dist/whatsapp-cli.js mark-read --chat EXACT_JID [--message MESSAGE_ID] --approved
 ```
 
 The default draft owner is the trusted local Telegram workflow. For a WhatsApp

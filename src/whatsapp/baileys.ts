@@ -25,7 +25,7 @@ import type { WhatsAppConfig } from "./config.js";
 import { safeMediaPath } from "./gowa.js";
 import { DOCUMENT_LIMIT, verifyAttachment, type WhatsAppAttachment } from "./media.js";
 import { jidNumber, type WhatsAppMessage } from "./policy.js";
-import type { VoiceCallOptions, WhatsAppTransport } from "./transport.js";
+import type { VoiceCallOptions, WhatsAppBlockAction, WhatsAppChatAction, WhatsAppDeleteScope, WhatsAppTransport } from "./transport.js";
 
 /** Node 24 built-in SQLite auth store matching Baileys production SignalKeyStore requirements
  * (transactional writes, BufferJSON serialization, listIds, cacheable wrapper). */
@@ -178,6 +178,25 @@ export class BaileysHistoryStore {
     if (!row) row = this.db.prepare("SELECT raw_json FROM messages WHERE id=? LIMIT 1").get(id) as { raw_json?: string } | undefined;
     if (!row?.raw_json) return undefined;
     return JSON.parse(row.raw_json, BufferJSON.reviver) as WAMessage;
+  }
+
+  getChatName(chatJid: string): string | undefined {
+    const row = this.db.prepare("SELECT name FROM chats WHERE jid=?").get(chatJid) as { name?: string } | undefined;
+    return row?.name?.trim() || undefined;
+  }
+
+  updateMessageBody(chatJid: string, id: string, body: string): void {
+    this.db.prepare("UPDATE messages SET body=? WHERE chat_jid=? AND id=?").run(body, chatJid, id);
+  }
+
+  lastMessagesForChat(chatJid: string): Array<{ key: WAMessageKey; messageTimestamp: number }> {
+    const row = this.db.prepare("SELECT raw_json, timestamp FROM messages WHERE chat_jid=? ORDER BY timestamp DESC LIMIT 1").get(chatJid) as { raw_json?: string; timestamp?: number } | undefined;
+    if (!row?.raw_json) return [];
+    const parsed = JSON.parse(row.raw_json, BufferJSON.reviver) as WAMessage;
+    if (!parsed?.key?.id || !parsed?.key?.remoteJid) return [];
+    const rawTs = Number(parsed.messageTimestamp ?? (row.timestamp ? Math.floor(row.timestamp / 1000) : 0));
+    const tsSec = rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs;
+    return [{ key: parsed.key, messageTimestamp: tsSec }];
   }
 
   listChats(search = "", offset = 0, limit = 100): Record<string, unknown> {
@@ -487,9 +506,15 @@ export class BaileysClient implements WhatsAppTransport {
     }
   }
 
-  async send(chat: string, text: string, messageId?: string): Promise<string> {
+  async send(chat: string, text: string, messageId?: string, replyTo?: string): Promise<string> {
     await this.assertAccount();
-    const sent = await this.sock!.sendMessage(chat, { text }, messageId ? { messageId } : undefined);
+    let quoted: WAMessage | undefined;
+    if (replyTo) {
+      quoted = this.history.getRawMessage(chat, replyTo);
+      if (!quoted) throw new Error("Quoted message not found in local Baileys store.");
+    }
+    const opts = (messageId || quoted) ? { ...(messageId ? { messageId } : {}), ...(quoted ? { quoted } : {}) } : undefined;
+    const sent = await this.sock!.sendMessage(chat, { text }, opts);
     const id = sent?.key?.id;
     if (!id) throw new Error("WhatsApp did not return a sent message ID. Delivery is uncertain; do not retry automatically.");
     if (messageId && id !== messageId) throw new Error("Baileys did not honor the reserved WhatsApp message ID. Do not retry automatically.");
@@ -499,13 +524,138 @@ export class BaileysClient implements WhatsAppTransport {
 
   async edit(chat: string, messageId: string, text: string): Promise<void> {
     await this.assertAccount();
-    const key: WAMessageKey = { remoteJid: chat, id: messageId, fromMe: true };
+    const stored = this.history.getRawMessage(chat, messageId);
+    const key: WAMessageKey = stored?.key?.fromMe ? stored.key : { remoteJid: chat, id: messageId, fromMe: true };
     await this.sock!.sendMessage(chat, { text, edit: key });
+    this.history.updateMessageBody(chat, messageId, text);
   }
 
-  async sendDocument(chat: string, file: WhatsAppAttachment, caption = "", messageId?: string): Promise<string> {
+  async deleteMessage(chat: string, messageId: string, scope: WhatsAppDeleteScope): Promise<void> {
+    await this.assertAccount();
+    const stored = this.history.getRawMessage(chat, messageId);
+    const key: WAMessageKey = stored?.key ?? { remoteJid: chat, id: messageId, fromMe: true };
+    if (scope === "everyone") {
+      await this.sock!.sendMessage(chat, { delete: key });
+      return;
+    }
+    const rawTs = Number(stored?.messageTimestamp ?? Math.floor(Date.now() / 1000));
+    const timestamp = rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs;
+    await this.sock!.chatModify({ deleteForMe: { deleteMedia: false, key, timestamp } }, chat);
+  }
+
+  async starMessage(chat: string, messageId: string, star: boolean): Promise<void> {
+    await this.assertAccount();
+    const stored = this.history.getRawMessage(chat, messageId);
+    await this.sock!.star(chat, [{ id: messageId, fromMe: Boolean(stored?.key?.fromMe) }], star);
+  }
+
+  async setBlockStatus(chat: string, action: WhatsAppBlockAction): Promise<void> {
+    await this.assertAccount();
+    await this.sock!.updateBlockStatus(chat, action);
+  }
+
+  async blocklist(): Promise<string[]> {
+    await this.assertAccount();
+    const list = await this.sock!.fetchBlocklist();
+    return list.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+  }
+
+  async chatAction(chat: string, action: WhatsAppChatAction): Promise<void> {
+    await this.assertAccount();
+    if (action.kind === "archive" || action.kind === "unarchive") {
+      const lastMessages = this.history.lastMessagesForChat(chat);
+      if (!lastMessages.length) throw new Error("No stored messages found for this chat; Baileys requires a message reference to archive or unarchive.");
+      await this.sock!.chatModify({ archive: action.kind === "archive", lastMessages }, chat);
+      return;
+    }
+    if (action.kind === "mute") {
+      await this.sock!.chatModify({ mute: action.muteEndMs }, chat);
+      return;
+    }
+    if (action.kind === "unmute") {
+      await this.sock!.chatModify({ mute: null }, chat);
+      return;
+    }
+    if (action.kind === "pin" || action.kind === "unpin") {
+      await this.sock!.chatModify({ pin: action.kind === "pin" }, chat);
+      return;
+    }
+    if (action.kind === "mark-read") {
+      if (action.messageId) {
+        const stored = this.history.getRawMessage(chat, action.messageId);
+        const key: WAMessageKey = stored?.key ?? { remoteJid: chat, id: action.messageId, fromMe: false };
+        await this.sock!.readMessages([key]);
+        return;
+      }
+      const lastMessages = this.history.lastMessagesForChat(chat);
+      if (!lastMessages.length) throw new Error("No stored messages found for this chat; pass --message MESSAGE_ID or wait for a message in local history.");
+      await this.sock!.readMessages(lastMessages.map((m) => m.key));
+      await this.sock!.chatModify({ markRead: true, lastMessages }, chat);
+      return;
+    }
+    if (action.kind === "mark-unread") {
+      const lastMessages = this.history.lastMessagesForChat(chat);
+      if (!lastMessages.length) throw new Error("No stored messages found for this chat; Baileys requires a message reference to mark a chat unread.");
+      await this.sock!.chatModify({ markRead: false, lastMessages }, chat);
+    }
+  }
+
+  async contactInfo(chat: string): Promise<Record<string, unknown>> {
+    await this.assertAccount();
+    const isGroup = chat.endsWith("@g.us");
+    const [existsList, profilePictureUrl, status, disappearingDuration] = await Promise.all([
+      isGroup ? Promise.resolve(undefined) : this.sock!.onWhatsApp(chat).catch(() => undefined),
+      this.sock!.profilePictureUrl(chat, "image").catch(() => undefined),
+      isGroup ? Promise.resolve(undefined) : this.sock!.fetchStatus(chat).catch(() => undefined),
+      isGroup ? Promise.resolve(undefined) : this.sock!.fetchDisappearingDuration(chat).catch(() => undefined),
+    ]);
+    const match = Array.isArray(existsList) ? existsList[0] : undefined;
+    return {
+      jid: match?.jid ?? chat,
+      name: this.history.getChatName(chat) ?? null,
+      exists: match ? Boolean(match.exists) : null,
+      profilePictureUrl: profilePictureUrl ?? null,
+      status: status ?? null,
+      disappearingDuration: disappearingDuration ?? null,
+    };
+  }
+
+  async privacySettings(): Promise<Record<string, string>> {
+    await this.assertAccount();
+    return await this.sock!.fetchPrivacySettings(true);
+  }
+
+  async groups(): Promise<Record<string, unknown>> {
+    await this.assertAccount();
+    const participating = await this.sock!.groupFetchAllParticipating();
+    return {
+      data: Object.values(participating).map((group) => ({
+        id: group.id,
+        subject: group.subject,
+        size: group.size ?? group.participants?.length ?? 0,
+        owner: group.owner ?? null,
+        creation: group.creation ? new Date(group.creation * 1000).toISOString() : null,
+        desc: group.desc ?? null,
+        announce: Boolean(group.announce),
+        restrict: Boolean(group.restrict),
+      })),
+    };
+  }
+
+  async groupInfo(chat: string): Promise<Record<string, unknown>> {
+    await this.assertAccount();
+    if (!chat.endsWith("@g.us")) throw new Error("Group metadata requires a group JID ending in @g.us.");
+    return { data: await this.sock!.groupMetadata(chat) };
+  }
+
+  async sendDocument(chat: string, file: WhatsAppAttachment, caption = "", messageId?: string, replyTo?: string): Promise<string> {
     await verifyAttachment(file, this.options.outgoingRoot);
     await this.assertAccount();
+    let quoted: WAMessage | undefined;
+    if (replyTo) {
+      quoted = this.history.getRawMessage(chat, replyTo);
+      if (!quoted) throw new Error("Quoted message not found in local Baileys store.");
+    }
     const sent = await this.sock!.sendMessage(
       chat,
       {
@@ -516,6 +666,7 @@ export class BaileysClient implements WhatsAppTransport {
       },
       {
         ...(messageId ? { messageId } : {}),
+        ...(quoted ? { quoted } : {}),
         mediaUploadTimeoutMs: 120_000,
       },
     );

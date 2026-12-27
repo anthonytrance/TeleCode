@@ -23,11 +23,13 @@ export class WhatsAppStore {
       );
       CREATE TABLE IF NOT EXISTS drafts (
         id TEXT PRIMARY KEY, owner_chat TEXT NOT NULL, chat TEXT NOT NULL, body TEXT NOT NULL,
-        status TEXT NOT NULL, created_at INTEGER NOT NULL, reviewed_at INTEGER, attachments TEXT NOT NULL DEFAULT '[]'
+        status TEXT NOT NULL, created_at INTEGER NOT NULL, reviewed_at INTEGER, attachments TEXT NOT NULL DEFAULT '[]',
+        reply_to TEXT
       );`);
     const draftColumns = this.db.prepare("PRAGMA table_info(drafts)").all();
     if (!draftColumns.some((row) => row.name === "reviewed_at")) this.db.exec("ALTER TABLE drafts ADD COLUMN reviewed_at INTEGER");
     if (!draftColumns.some((row) => row.name === "attachments")) this.db.exec("ALTER TABLE drafts ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
+    if (!draftColumns.some((row) => row.name === "reply_to")) this.db.exec("ALTER TABLE drafts ADD COLUMN reply_to TEXT");
   }
 
   recover(): void {
@@ -96,10 +98,10 @@ export class WhatsAppStore {
     return !!this.db.prepare("SELECT 1 FROM sends WHERE message_id=? LIMIT 1").get(message.id);
   }
 
-  draft(ownerChat: string, chat: string, body: string, attachments: WhatsAppAttachment[] = []): Record<string, unknown> {
+  draft(ownerChat: string, chat: string, body: string, attachments: WhatsAppAttachment[] = [], replyTo?: string): Record<string, unknown> {
     if ((!body.trim() && !attachments.length) || body.length > 3500 || attachments.length > 20) throw new Error("Drafts need text or attachments, with at most 3500 caption characters and 20 documents.");
     const id = randomUUID().slice(0, 12);
-    this.db.prepare("INSERT INTO drafts (id, owner_chat, chat, body, status, created_at, attachments) VALUES (?, ?, ?, ?, 'draft', ?, ?)").run(id, ownerChat, chat, body, Date.now(), JSON.stringify(attachments));
+    this.db.prepare("INSERT INTO drafts (id, owner_chat, chat, body, status, created_at, attachments, reply_to) VALUES (?, ?, ?, ?, 'draft', ?, ?, ?)").run(id, ownerChat, chat, body, Date.now(), JSON.stringify(attachments), replyTo ?? null);
     return this.getDraft(id)!;
   }
 

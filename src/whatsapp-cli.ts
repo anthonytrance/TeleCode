@@ -22,15 +22,17 @@ async function main(): Promise<void> {
     options: {
       workspace: { type: "string" }, number: { type: "string" }, owner: { type: "string" },
       "owner-chat": { type: "string" }, to: { type: "string" }, "text-file": { type: "string" },
+      text: { type: "string" }, "reply-to": { type: "string" },
       file: { type: "string", multiple: true }, caption: { type: "string" }, requested: { type: "boolean" },
       chat: { type: "string" }, message: { type: "string" }, "message-file": { type: "string" },
+      emoji: { type: "string" }, for: { type: "string" }, duration: { type: "string" },
       voice: { type: "string" }, search: { type: "string" }, offset: { type: "string" },
       approved: { type: "boolean" }, help: { type: "boolean" },
     },
   });
   const command = positionals[0];
   if (!command || values.help) {
-    console.log("TeleCode WhatsApp: init --number TEST --owner ACTUAL; backend baileys|gowa; voice [NAME]; call [--to NUMBER] [--message TEXT | --message-file FILE] [--voice NAME]; configure-gowa; pair-code; pair-qr; status; chats; messages --chat JID; download --chat JID --message ID; draft --to NUMBER (--text-file FILE | --file FILE [--file FILE]) [--caption TEXT] [--owner-chat JID]; deliver --owner-chat JID --file FILE --requested; confirm DRAFT_ID --approved. All commands accept --workspace DIR. The normal TeleCode bridge starts the listener and connector once configured.");
+    console.log("TeleCode WhatsApp: init --number TEST --owner ACTUAL; backend baileys|gowa; voice [NAME]; call [--to NUMBER] [--message TEXT | --message-file FILE] [--voice NAME]; configure-gowa; pair-code; pair-qr; status; chats; messages --chat JID; download --chat JID --message ID; contact --chat JID; privacy; groups; group --chat GROUP_JID; blocklist; block --chat JID --approved; unblock --chat JID --approved; draft --to NUMBER (--text-file FILE | --file FILE [--file FILE]) [--caption TEXT] [--reply-to MSG_ID] [--owner-chat JID]; deliver --owner-chat JID --file FILE --requested; confirm DRAFT_ID --approved; edit --chat JID --message ID (--text TEXT | --text-file FILE) --approved; delete --chat JID --message ID [--for everyone|me] --approved; react --chat JID --message ID --emoji EMOJI --approved; star|unstar --chat JID --message ID --approved; archive|unarchive|unmute|pin-chat|unpin-chat|mark-unread --chat JID --approved; mute --chat JID [--duration forever|8h|1w|SECONDS] --approved; mark-read --chat JID [--message ID] --approved. All commands accept --workspace DIR. The normal TeleCode bridge starts the listener and connector once configured.");
     return;
   }
   const workspace = path.resolve(values.workspace ?? loadConfig().workspace);
@@ -148,7 +150,13 @@ async function main(): Promise<void> {
   } else if (command === "draft") {
     if (!values.to || (!values["text-file"] && !values.file?.length)) throw new Error("Use --to and --text-file or --file. Drafting sends nothing to the recipient.");
     route = "/draft"; method = "POST";
-    body = { ownerChat: values["owner-chat"] ?? "telegram", to: values.to, text: values["text-file"] ? readFileSync(values["text-file"], "utf8") : values.caption ?? "", files: values.file };
+    body = {
+      ownerChat: values["owner-chat"] ?? "telegram",
+      to: values.to,
+      text: values["text-file"] ? readFileSync(values["text-file"], "utf8") : values.caption ?? "",
+      files: values.file,
+      ...(values["reply-to"] ? { replyTo: values["reply-to"] } : {}),
+    };
   } else if (command === "deliver") {
     if (!values["owner-chat"] || !values.file?.length || values.requested !== true) throw new Error("Use --owner-chat OWNER_JID --file LOCAL_FILE --requested only for attachments the owner explicitly asked to receive.");
     route = "/deliver"; method = "POST";
@@ -159,12 +167,91 @@ async function main(): Promise<void> {
   } else if (command === "confirm") {
     if (values.approved !== true || !positionals[1]) throw new Error("Confirm only after the owner approves the exact recipient and final text. Supply DRAFT_ID --approved.");
     route = "/confirm"; method = "POST"; body = { id: positionals[1], approved: true };
+  } else if (command === "blocklist") {
+    route = "/blocklist";
+  } else if (command === "block" || command === "unblock") {
+    const target = values.chat ?? values.to ?? positionals[1];
+    if (!target || values.approved !== true) throw new Error(`Use ${command} --chat NUMBER_OR_JID --approved after explicit owner approval.`);
+    route = "/block"; method = "POST"; body = { chat: target, action: command, approved: true };
+  } else if (command === "edit") {
+    const editedText = values["text-file"] ? readFileSync(values["text-file"], "utf8") : values.text;
+    if (!values.chat || !values.message || !editedText || values.approved !== true) {
+      throw new Error("Use edit --chat EXACT_JID --message MESSAGE_ID (--text TEXT | --text-file FILE) --approved after explicit owner approval.");
+    }
+    route = "/edit"; method = "POST"; body = { chat: values.chat, messageId: values.message, text: editedText, approved: true };
+  } else if (command === "delete") {
+    const scope = values.for ?? "everyone";
+    if (!values.chat || !values.message || (scope !== "everyone" && scope !== "me") || values.approved !== true) {
+      throw new Error("Use delete --chat EXACT_JID --message MESSAGE_ID [--for everyone|me] --approved after explicit owner approval.");
+    }
+    route = "/delete"; method = "POST"; body = { chat: values.chat, messageId: values.message, scope, approved: true };
+  } else if (command === "react") {
+    if (!values.chat || !values.message || values.emoji === undefined || values.approved !== true) {
+      throw new Error("Use react --chat EXACT_JID --message MESSAGE_ID --emoji EMOJI --approved (empty --emoji removes a reaction).");
+    }
+    route = "/react"; method = "POST"; body = { chat: values.chat, messageId: values.message, emoji: values.emoji, approved: true };
+  } else if (command === "star" || command === "unstar") {
+    if (!values.chat || !values.message || values.approved !== true) {
+      throw new Error(`Use ${command} --chat EXACT_JID --message MESSAGE_ID --approved after explicit owner approval.`);
+    }
+    route = "/star"; method = "POST"; body = { chat: values.chat, messageId: values.message, star: command === "star", approved: true };
+  } else if (command === "archive" || command === "unarchive" || command === "unmute" || command === "pin-chat" || command === "unpin-chat" || command === "mark-unread") {
+    const target = values.chat ?? positionals[1];
+    if (!target || values.approved !== true) {
+      throw new Error(`Use ${command} --chat EXACT_JID --approved after explicit owner approval.`);
+    }
+    const kind = command === "pin-chat" ? "pin" : command === "unpin-chat" ? "unpin" : command;
+    route = "/chat-action"; method = "POST"; body = { chat: target, kind, approved: true };
+  } else if (command === "mute") {
+    const target = values.chat ?? positionals[1];
+    if (!target || values.approved !== true) {
+      throw new Error("Use mute --chat EXACT_JID [--duration forever|8h|1w|SECONDS] --approved after explicit owner approval.");
+    }
+    const muteEndMs = parseMuteDuration(values.duration ?? "forever");
+    route = "/chat-action"; method = "POST"; body = { chat: target, kind: "mute", muteEndMs, approved: true };
+  } else if (command === "mark-read") {
+    const target = values.chat ?? positionals[1];
+    if (!target || values.approved !== true) {
+      throw new Error("Use mark-read --chat EXACT_JID [--message MESSAGE_ID] --approved after explicit owner approval.");
+    }
+    route = "/chat-action"; method = "POST";
+    body = { chat: target, kind: "mark-read", ...(values.message ? { messageId: values.message } : {}), approved: true };
+  } else if (command === "contact") {
+    const target = values.chat ?? values.to ?? positionals[1];
+    if (!target) throw new Error("Use contact --chat NUMBER_OR_JID.");
+    route = `/contact?chat=${encodeURIComponent(target)}`;
+  } else if (command === "privacy") {
+    route = "/privacy";
+  } else if (command === "groups") {
+    route = "/groups";
+  } else if (command === "group") {
+    const target = values.chat ?? positionals[1];
+    if (!target) throw new Error("Use group --chat GROUP_JID.");
+    route = `/group?chat=${encodeURIComponent(target)}`;
   } else throw new Error("Unknown WhatsApp command. Use --help.");
   const response = await localJsonRequest(`http://127.0.0.1:${config.port}${route}`, method,
     { Authorization: `Bearer ${config.controlToken}`, "Content-Type": "application/json" }, body);
   const result = response.data;
   if (response.status < 200 || response.status >= 300) throw new Error((result as { error?: string }).error ?? `WhatsApp request failed (${response.status}).`);
   console.log(JSON.stringify(result, null, 2));
+}
+
+function parseMuteDuration(raw: string): number {
+  const value = raw.trim().toLowerCase();
+  if (value === "forever" || value === "indefinite" || value === "-1") return -1;
+  const unitMatch = /^(\d+)([smhdw])$/.exec(value);
+  if (unitMatch) {
+    const amount = Number(unitMatch[1]);
+    const multipliers: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+    if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("Invalid mute duration.");
+    return Date.now() + amount * multipliers[unitMatch[2]];
+  }
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    if (!Number.isSafeInteger(seconds) || seconds <= 0) throw new Error("Invalid mute duration.");
+    return Date.now() + seconds * 1000;
+  }
+  throw new Error("Invalid --duration. Use forever, 8h, 1w, <N><s|m|h|d|w>, or positive seconds.");
 }
 
 main().catch((error) => { console.error(error instanceof Error ? error.message : "WhatsApp command failed."); process.exitCode = 1; });

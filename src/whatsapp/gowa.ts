@@ -40,7 +40,8 @@ export class GowaClient implements WhatsAppTransport {
     if (state.is_connected !== true || state.is_logged_in !== true) throw new Error("WhatsApp is not connected. Complete Linked Devices pairing first.");
   }
 
-  async send(chat: string, text: string, messageId?: string): Promise<string> {
+  async send(chat: string, text: string, messageId?: string, replyTo?: string): Promise<string> {
+    if (replyTo) throw new Error("Quoted replies require the Baileys backend.");
     await this.assertAccount();
     const result = await this.request<{ message_id?: string }>("/send/message", "POST", { phone: chat, message: text }, 30_000, messageId ? { "X-Telecode-Message-Id": messageId } : {});
     if (!result.message_id) throw new Error("WhatsApp did not return a sent message ID. Delivery is uncertain; do not retry automatically.");
@@ -53,7 +54,8 @@ export class GowaClient implements WhatsAppTransport {
     await this.request(`/message/${encodeURIComponent(messageId)}/update`, "POST", { phone: chat, message: text });
   }
 
-  async sendDocument(chat: string, file: WhatsAppAttachment, caption = "", messageId?: string): Promise<string> {
+  async sendDocument(chat: string, file: WhatsAppAttachment, caption = "", messageId?: string, replyTo?: string): Promise<string> {
+    if (replyTo) throw new Error("Quoted replies require the Baileys backend.");
     if (!this.mediaRoot) throw new Error("WhatsApp media storage is unavailable.");
     await verifyAttachment(file, path.join(this.mediaRoot, "..", "outgoing"));
     await this.assertAccount();

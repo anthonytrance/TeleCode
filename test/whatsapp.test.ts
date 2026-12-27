@@ -12,6 +12,7 @@ import { AGENT_PREFIX, isSendApproval, parseWebhook, recipientJid, verifySignatu
 import { WhatsAppService } from "../src/whatsapp/service.js";
 import { WhatsAppStore } from "../src/whatsapp/store.js";
 import { snapshotAttachment, verifyAttachment } from "../src/whatsapp/media.js";
+import type { WhatsAppTransport } from "../src/whatsapp/transport.js";
 
 const account = "32470000001";
 const owner = "32470000002";
@@ -455,6 +456,108 @@ describe("WhatsApp HTTP and delivery integration, simulated WhatsApp backend", (
       expect(f.store.next(jid(owner))).toBeUndefined();
       expect(f.store.status()).toMatchObject({ events: [{ status: "interrupted", count: 1 }], sends: [{ status: "uncertain", count: 1 }] });
     } finally { await f.close(); }
+  });
+  it("rejects Baileys-only routes on GOWA and enforces auth and approval on edit/react", async () => {
+    const f = await fixture();
+    try {
+      expect((await f.call("/blocklist", undefined, false)).status).toBe(401);
+      expect((await f.call("/blocklist")).status).toBe(400);
+      expect((await f.call("/block", { chat: jid(stranger), action: "block", approved: true })).status).toBe(400);
+      expect((await f.call("/delete", { chat: jid(stranger), messageId: "M1", approved: true })).status).toBe(400);
+      expect((await f.call("/star", { chat: jid(stranger), messageId: "M1", star: true, approved: true })).status).toBe(400);
+      expect((await f.call("/chat-action", { chat: jid(stranger), kind: "archive", approved: true })).status).toBe(400);
+      expect((await f.call(`/contact?chat=${encodeURIComponent(jid(stranger))}`)).status).toBe(400);
+      expect((await f.call("/privacy")).status).toBe(400);
+      expect((await f.call("/groups")).status).toBe(400);
+      expect((await f.call("/group?chat=123@g.us")).status).toBe(400);
+      expect((await f.call("/edit", { chat: jid(stranger), messageId: "M1", text: "Hi" })).status).toBe(400);
+      expect((await f.call("/react", { chat: jid(stranger), messageId: "M1", emoji: "👍" })).status).toBe(400);
+    } finally { await f.close(); }
+  });
+  it("guards Baileys block, message, chat-action, lookup, and quoted-reply routes", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "telecode-whatsapp-baileys-routes-"));
+    const store = new WhatsAppStore(path.join(directory, "state.db"));
+    const cfg = config();
+    const transport: WhatsAppTransport = {
+      assertAccount: vi.fn(async () => {}),
+      send: vi.fn(async (_chat, _text, id) => id ?? "OUT-1"),
+      edit: vi.fn(async () => {}),
+      sendDocument: vi.fn(async (_chat, _file, _caption, id) => id ?? "DOC-1"),
+      react: vi.fn(async () => {}),
+      chats: vi.fn(async () => ({ data: [] })),
+      messages: vi.fn(async () => ({ data: [] })),
+      download: vi.fn(async () => ({ path: "", mediaType: "document" })),
+      sendPresence: vi.fn(async () => {}),
+      deleteMessage: vi.fn(async () => {}),
+      starMessage: vi.fn(async () => {}),
+      setBlockStatus: vi.fn(async () => {}),
+      blocklist: vi.fn(async () => [jid(stranger)]),
+      chatAction: vi.fn(async () => {}),
+      contactInfo: vi.fn(async (chat) => ({ jid: chat, exists: true, name: "Contact" })),
+      privacySettings: vi.fn(async () => ({ last: "contacts" })),
+      groups: vi.fn(async () => ({ data: [{ jid: "123@g.us", subject: "Crew", participants: 3 }] })),
+      groupInfo: vi.fn(async (chat) => ({ jid: chat, subject: "Crew", participants: [] })),
+      connectionInfo: () => ({ backend: "baileys", connected: true }),
+    };
+    const agent: WhatsAppAgent = {
+      run: vi.fn(async () => {}), abort: vi.fn(async () => {}), reset: vi.fn(async () => "Reset"), dispose: vi.fn(async () => {}),
+    };
+    const service = new WhatsAppService(cfg, store, transport, agent);
+    const port = await service.listen(0);
+    const call = async (route: string, body?: unknown) => fetch(`http://127.0.0.1:${port}${route}`, {
+      method: body ? "POST" : "GET",
+      headers: { Authorization: `Bearer ${cfg.controlToken}`, "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    try {
+      // Block/unblock guards: require approval, never block owners/self or groups.
+      expect((await call("/block", { chat: jid(stranger), action: "block" })).status).toBe(400);
+      expect((await call("/block", { chat: jid(owner), action: "block", approved: true })).status).toBe(400);
+      expect((await call("/block", { chat: jid(account), action: "block", approved: true })).status).toBe(400);
+      expect((await call("/block", { chat: "123@g.us", action: "block", approved: true })).status).toBe(400);
+      expect((await call("/block", { chat: stranger, action: "block", approved: true })).status).toBe(200);
+      expect(transport.setBlockStatus).toHaveBeenCalledWith(jid(stranger), "block");
+      expect((await call("/block", { chat: stranger, action: "unblock", approved: true })).status).toBe(200);
+      expect(transport.setBlockStatus).toHaveBeenCalledWith(jid(stranger), "unblock");
+      expect(await (await call("/blocklist")).json()).toEqual({ data: [jid(stranger)] });
+
+      // Edit, delete, react, star.
+      expect((await call("/edit", { chat: stranger, messageId: "M1", text: "Fixed", approved: true })).status).toBe(200);
+      expect(transport.edit).toHaveBeenCalledWith(jid(stranger), "M1", "Fixed");
+      expect((await call("/delete", { chat: stranger, messageId: "M1", scope: "everyone" })).status).toBe(400);
+      expect((await call("/delete", { chat: stranger, messageId: "M1", scope: "me", approved: true })).status).toBe(200);
+      expect(transport.deleteMessage).toHaveBeenCalledWith(jid(stranger), "M1", "me");
+      expect((await call("/react", { chat: stranger, messageId: "M1", emoji: "", approved: true })).status).toBe(200);
+      expect(transport.react).toHaveBeenCalledWith(jid(stranger), "M1", "");
+      expect((await call("/star", { chat: stranger, messageId: "M1", star: true, approved: true })).status).toBe(200);
+      expect(transport.starMessage).toHaveBeenCalledWith(jid(stranger), "M1", true);
+
+      // Chat actions.
+      expect((await call("/chat-action", { chat: stranger, kind: "mute", muteEndMs: 0, approved: true })).status).toBe(400);
+      expect((await call("/chat-action", { chat: stranger, kind: "mute", muteEndMs: -1, approved: true })).status).toBe(200);
+      expect(transport.chatAction).toHaveBeenCalledWith(jid(stranger), { kind: "mute", muteEndMs: -1 });
+      expect((await call("/chat-action", { chat: stranger, kind: "mark-read", messageId: "M1", approved: true })).status).toBe(200);
+      expect(transport.chatAction).toHaveBeenCalledWith(jid(stranger), { kind: "mark-read", messageId: "M1" });
+
+      // Read-only lookups.
+      expect(await (await call(`/contact?chat=${encodeURIComponent(stranger)}`)).json()).toMatchObject({ jid: jid(stranger), exists: true });
+      expect(await (await call("/privacy")).json()).toEqual({ data: { last: "contacts" } });
+      expect(await (await call("/groups")).json()).toMatchObject({ data: [{ jid: "123@g.us" }] });
+      expect((await call(`/group?chat=${encodeURIComponent(jid(stranger))}`)).status).toBe(400);
+      expect(await (await call("/group?chat=123%40g.us")).json()).toMatchObject({ jid: "123@g.us", subject: "Crew" });
+
+      // Quoted reply draft -> confirm passes replyTo through to transport.send.
+      const draftRes = await call("/draft", { ownerChat: "telegram", to: stranger, text: "Replying directly", replyTo: "ORIG-42" });
+      expect(draftRes.status).toBe(200);
+      const draft = await draftRes.json() as { id: string; reply_to: string };
+      expect(draft.reply_to).toBe("ORIG-42");
+      expect((await call("/confirm", { id: draft.id, approved: true })).status).toBe(200);
+      expect(transport.send).toHaveBeenCalledWith(jid(stranger), "Replying directly", expect.any(String), "ORIG-42");
+    } finally {
+      await service.close();
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
 
